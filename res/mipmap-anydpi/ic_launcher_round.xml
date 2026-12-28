@@ -1,0 +1,14 @@
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <inset
+            android:insetLeft="4dp"
+            android:insetTop="4dp"
+            android:insetRight="4dp"
+            android:insetBottom="4dp">
+            <shape android:shape="oval">
+                <solid android:color="@color/icon_background" />
+            </shape>
+        </inset>
+    </item>
+    <item android:drawable="@drawable/ic_launcher_foreground" />
+</layer-list>
