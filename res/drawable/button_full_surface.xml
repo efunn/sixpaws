@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Nothing is drawn until the button is pressed or switched on. -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android" android:constantSize="true">
+    <item android:state_pressed="true" android:drawable="@drawable/ic_full_surface" />
+    <item android:state_activated="true" android:drawable="@drawable/ic_full_surface" />
+    <item android:drawable="@android:color/transparent" />
+</selector>

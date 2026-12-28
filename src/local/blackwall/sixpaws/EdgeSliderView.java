@@ -9,47 +9,50 @@ import android.view.View;
 
 /**
  * A vertical slider docked to a screen edge. Its touchable bounds are always
- * generous (set by the caller's layout width), but it only draws a small,
- * unobtrusive nub when idle; touching it anywhere in those bounds expands it
- * into a full draggable track for the duration of the touch, then it
- * collapses back to the nub on release.
+ * generous (set by the caller's layout width), but when idle it only shows a
+ * small bump on the screen edge at the current setting, over a line along
+ * the edge showing the range. Touching anywhere in
+ * the bounds pops the bump out over the full track until release.
  */
 public final class EdgeSliderView extends View {
     public interface OnValueChangeListener {
-        void onValueChanged(int progress);
+        /** 0 is the bottom of the track, 1 is the top. */
+        void onValueChanged(float value);
     }
 
-    private int progress = 0;
-    private boolean expanded = false;
+    private final boolean onLeftEdge;
+    /** Whether the track fills up to the thumb, for amounts, or stays plain,
+     * for a position along a range. */
+    private final boolean fills;
+    private float value = 0f;
     private OnValueChangeListener listener;
 
-    private final Paint nubPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private boolean expanded = false;
+
     private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint thumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float density;
 
-    public EdgeSliderView(Context context) {
+    public EdgeSliderView(Context context, boolean onLeftEdge, boolean fills) {
         super(context);
+        this.onLeftEdge = onLeftEdge;
+        this.fills = fills;
         density = context.getResources().getDisplayMetrics().density;
-        int red = Color.rgb(220, 38, 38);
-        nubPaint.setColor(Color.argb(150, 220, 38, 38));
         trackPaint.setColor(Color.argb(90, 255, 255, 255));
-        fillPaint.setColor(red);
-        thumbPaint.setColor(Color.WHITE);
+        fillPaint.setColor(Color.WHITE);
+        borderPaint.setColor(Color.BLACK);
+        borderPaint.setStyle(Paint.Style.STROKE);
+        borderPaint.setStrokeWidth(1.5f * density);
     }
 
     public void setListener(OnValueChangeListener listener) {
         this.listener = listener;
     }
 
-    public void setProgress(int progress) {
-        this.progress = clampInt(progress, 0, 100);
+    public void setValue(float value) {
+        this.value = clampFloat(value, 0f, 1f);
         invalidate();
-    }
-
-    public int getProgress() {
-        return progress;
     }
 
     private float thumbRadius() {
@@ -78,7 +81,7 @@ public final class EdgeSliderView extends View {
 
     // The usable track is inset by the thumb's own radius at both ends so the
     // thumb circle never tries to draw past the view's own bounds (which
-    // would otherwise get silently clipped at progress 0 or 100).
+    // would otherwise get silently clipped at either end).
     private void updateFromY(float y) {
         int h = getHeight();
         float radius = thumbRadius();
@@ -86,22 +89,17 @@ public final class EdgeSliderView extends View {
         if (usable <= 0) {
             return;
         }
-        float t = 1f - clampFloat((y - radius) / usable, 0f, 1f);
-        progress = Math.round(t * 100f);
+        value = 1f - clampFloat((y - radius) / usable, 0f, 1f);
         invalidate();
         if (listener != null) {
-            listener.onValueChanged(progress);
+            listener.onValueChanged(value);
         }
     }
 
     private float thumbY(int h) {
         float radius = thumbRadius();
         float usable = h - 2 * radius;
-        return radius + usable * (1f - progress / 100f);
-    }
-
-    private static int clampInt(int v, int lo, int hi) {
-        return Math.max(lo, Math.min(v, hi));
+        return radius + usable * (1f - value);
     }
 
     private static float clampFloat(float v, float lo, float hi) {
@@ -120,21 +118,40 @@ public final class EdgeSliderView extends View {
         float radius = thumbRadius();
         float thumbY = thumbY(h);
 
-        if (!expanded) {
-            float nubWidth = 6 * density;
-            float nubHeight = 36 * density;
-            float top = Math.max(0, Math.min(h - nubHeight, thumbY - nubHeight / 2f));
-            canvas.drawRoundRect(cx - nubWidth / 2f, top, cx + nubWidth / 2f, top + nubHeight,
-                    nubWidth / 2f, nubWidth / 2f, nubPaint);
-            return;
+        if (expanded) {
+            drawTrack(canvas, cx, 3 * density, thumbY);
+        } else {
+            // Docked: the same track moved to the screen edge, half of it past it.
+            drawTrack(canvas, onLeftEdge ? 0f : w, 4 * density, thumbY);
         }
 
-        float trackHalfWidth = 3 * density;
-        canvas.drawRoundRect(cx - trackHalfWidth, radius, cx + trackHalfWidth, h - radius,
-                trackHalfWidth, trackHalfWidth, trackPaint);
-        canvas.drawRoundRect(cx - trackHalfWidth, thumbY, cx + trackHalfWidth, h - radius,
-                trackHalfWidth, trackHalfWidth, fillPaint);
-        canvas.drawCircle(cx, thumbY, radius, thumbPaint);
-        canvas.drawCircle(cx, thumbY, radius - 3 * density, fillPaint);
+        // The end past the screen edge is never seen, leaving a bump, or a tab
+        // reaching just past the track when popped out.
+        float restDepth = 7 * density;
+        float depth = expanded ? cx + radius : restDepth;
+        float halfHeight = 18 * density;
+        // Same corners at any length, so the tab is the bump pulled longer.
+        float corner = restDepth;
+        float left = onLeftEdge ? -halfHeight : w - depth;
+        float right = onLeftEdge ? depth : w + halfHeight;
+        drawBordered(canvas, left, thumbY - halfHeight, right, thumbY + halfHeight, corner, fillPaint);
+    }
+
+    private void drawTrack(Canvas canvas, float centerX, float halfWidth, float thumbY) {
+        float left = centerX - halfWidth;
+        float right = centerX + halfWidth;
+        float top = thumbRadius();
+        float bottom = getHeight() - thumbRadius();
+        canvas.drawRoundRect(left, top, right, bottom, halfWidth, halfWidth, trackPaint);
+        if (fills) {
+            canvas.drawRoundRect(left, thumbY, right, bottom, halfWidth, halfWidth, fillPaint);
+        }
+        canvas.drawRoundRect(left, top, right, bottom, halfWidth, halfWidth, borderPaint);
+    }
+
+    private void drawBordered(Canvas canvas, float left, float top, float right, float bottom,
+                              float corner, Paint fill) {
+        canvas.drawRoundRect(left, top, right, bottom, corner, corner, fill);
+        canvas.drawRoundRect(left, top, right, bottom, corner, corner, borderPaint);
     }
 }

@@ -7,25 +7,22 @@ package local.blackwall.sixpaws;
 public final class Filters {
     public static final int NORMAL = 0;
     public static final int EDGES = 1;
-    public static final int CURVES = 2;
 
-    public static final String[] NAMES = {"Normal", "Edges", "Curves"};
+    public static final String[] NAMES = {"Normal", "Edges"};
 
     private Filters() {
     }
 
+    /** The user's curves go on first in every mode, so in Edges they also
+     * change which edges get picked up. */
     public static int[] apply(int filterId, int[] src, int width, int height,
                                float intensity, float edgeFrequency,
                                int[] masterLut, int[] rLut, int[] gLut, int[] bLut) {
-        switch (filterId) {
-            case EDGES:
-                return edges(src, width, height, intensity, edgeFrequency);
-            case CURVES:
-                return curves(src, width, height, intensity, masterLut, rLut, gLut, bLut);
-            case NORMAL:
-            default:
-                return src;
+        curves(src, masterLut, rLut, gLut, bLut);
+        if (filterId == EDGES) {
+            return edges(src, width, height, intensity, edgeFrequency);
         }
+        return src;
     }
 
     private static int clamp(int v) {
@@ -36,33 +33,25 @@ public final class Filters {
         return (77 * r + 150 * g + 29 * b) >> 8;
     }
 
-    /** Fast per-pixel RGB + brightness curve: the intensity slider drives a
-     * baseline S-curve + warm/cool tint, then the user-drawn R/G/B curves are
-     * applied, then the user-drawn master (RGB) curve on top. */
-    private static int[] curves(int[] src, int width, int height, float intensity,
-                                 int[] masterLut, int[] rLut, int[] gLut, int[] bLut) {
-        int[] baseLut = new int[256];
-        float blend = Math.max(0f, Math.min(1f, intensity));
-        int tint = Math.round(blend * 10f);
+    /** Applies the R/G/B curves, then the master curve on top, in place.
+     * Untouched curves are straight lines and change nothing. */
+    private static void curves(int[] pixels, int[] masterLut, int[] rLut, int[] gLut, int[] bLut) {
+        int[] r = new int[256], g = new int[256], b = new int[256];
+        boolean unchanged = true;
         for (int i = 0; i < 256; i++) {
-            float t = i / 255f;
-            float s = t * t * (3f - 2f * t);
-            float eased = t + (s - t) * blend;
-            baseLut[i] = clamp(Math.round(eased * 255f));
+            r[i] = masterLut[rLut[i]];
+            g[i] = masterLut[gLut[i]];
+            b[i] = masterLut[bLut[i]];
+            unchanged &= r[i] == i && g[i] == i && b[i] == i;
         }
-        int[] dst = new int[src.length];
-        for (int i = 0; i < src.length; i++) {
-            int p = src[i];
-            int a = p & 0xFF000000;
-            int r = clamp(baseLut[(p >>> 16) & 0xFF] + tint);
-            int g = baseLut[(p >>> 8) & 0xFF];
-            int b = clamp(baseLut[p & 0xFF] - tint * 2 / 3);
-            r = masterLut[rLut[r]];
-            g = masterLut[gLut[g]];
-            b = masterLut[bLut[b]];
-            dst[i] = a | (r << 16) | (g << 8) | b;
+        if (unchanged) {
+            return;
         }
-        return dst;
+        for (int i = 0; i < pixels.length; i++) {
+            int p = pixels[i];
+            pixels[i] = (p & 0xFF000000) | (r[(p >>> 16) & 0xFF] << 16)
+                    | (g[(p >>> 8) & 0xFF] << 8) | b[p & 0xFF];
+        }
     }
 
     /** Edge magnitude (Manhattan-distance Sobel approximation, no sqrt) drawn
