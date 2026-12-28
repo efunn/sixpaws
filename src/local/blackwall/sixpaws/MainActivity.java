@@ -189,6 +189,9 @@ public final class MainActivity extends Activity {
 
         LinearLayout topRightRow = new LinearLayout(this);
         topRightRow.setOrientation(LinearLayout.HORIZONTAL);
+        // Default baseline alignment shifts each child's background to align
+        // text baselines, which crops the top of pill-shaped backgrounds.
+        topRightRow.setBaselineAligned(false);
         topRightRow.setGravity(Gravity.CENTER_VERTICAL);
         FrameLayout.LayoutParams topRightLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
@@ -358,6 +361,9 @@ public final class MainActivity extends Activity {
 
         LinearLayout tabsRow = new LinearLayout(this);
         tabsRow.setOrientation(LinearLayout.HORIZONTAL);
+        // Same baseline-alignment fix as topRightRow: without this, each
+        // pill's rounded background gets its top edge clipped by a few px.
+        tabsRow.setBaselineAligned(false);
         tabsRow.setGravity(Gravity.CENTER);
         String[] tabNames = {"RGB", "R", "G", "B"};
         int[] channels = {CurveEditorView.MASTER, CurveEditorView.RED, CurveEditorView.GREEN, CurveEditorView.BLUE};
