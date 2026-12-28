@@ -1,23 +1,28 @@
+<!-- A dog's paw print with two extra toes. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
     <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeWidth="3"
-        android:pathData="M42,46 A8,8 0 1,1 26,46 A8,8 0 1,1 42,46 Z
-                           M55,34 A9,9 0 1,1 37,34 A9,9 0 1,1 55,34 Z
-                           M71,34 A9,9 0 1,1 53,34 A9,9 0 1,1 71,34 Z
-                           M82,46 A8,8 0 1,1 66,46 A8,8 0 1,1 82,46 Z" />
-    <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M72,70 A18,13 0 1,1 36,70 A18,13 0 1,1 72,70 Z
-                           M35,48 A5,5 0 1,1 25,48 A5,5 0 1,1 35,48 Z
-                           M45,38 A5,5 0 1,1 35,38 A5,5 0 1,1 45,38 Z
-                           M54,32 A5,5 0 1,1 44,32 A5,5 0 1,1 54,32 Z
-                           M64,32 A5,5 0 1,1 54,32 A5,5 0 1,1 64,32 Z
-                           M73,38 A5,5 0 1,1 63,38 A5,5 0 1,1 73,38 Z
-                           M83,48 A5,5 0 1,1 73,48 A5,5 0 1,1 83,48 Z" />
+        android:pathData="M54,52 C60,52 63,57 66,62 C69,66.5 70,70 68,73.5 C66,77 61.5,77 58,75.5 C55.5,74.5 52.5,74.5 50,75.5 C46.5,77 42,77 40,73.5 C38,70 39,66.5 42,62 C45,57 48,52 54,52 Z" />
+    <group android:rotation="-71" android:pivotX="54" android:pivotY="64">
+        <path android:fillColor="#FFFFFFFF" android:pathData="M49.7,39 A4.3,6.4 0 1,1 58.3,39 A4.3,6.4 0 1,1 49.7,39 Z" />
+    </group>
+    <group android:rotation="-41" android:pivotX="54" android:pivotY="64">
+        <path android:fillColor="#FFFFFFFF" android:pathData="M49.2,38 A4.8,7.2 0 1,1 58.8,38 A4.8,7.2 0 1,1 49.2,38 Z" />
+    </group>
+    <group android:rotation="-13" android:pivotX="54" android:pivotY="64">
+        <path android:fillColor="#FFFFFFFF" android:pathData="M49,37 A5,7.6 0 1,1 59,37 A5,7.6 0 1,1 49,37 Z" />
+    </group>
+    <group android:rotation="13" android:pivotX="54" android:pivotY="64">
+        <path android:fillColor="#FFFFFFFF" android:pathData="M49,37 A5,7.6 0 1,1 59,37 A5,7.6 0 1,1 49,37 Z" />
+    </group>
+    <group android:rotation="41" android:pivotX="54" android:pivotY="64">
+        <path android:fillColor="#FFFFFFFF" android:pathData="M49.2,38 A4.8,7.2 0 1,1 58.8,38 A4.8,7.2 0 1,1 49.2,38 Z" />
+    </group>
+    <group android:rotation="71" android:pivotX="54" android:pivotY="64">
+        <path android:fillColor="#FFFFFFFF" android:pathData="M49.7,39 A4.3,6.4 0 1,1 58.3,39 A4.3,6.4 0 1,1 49.7,39 Z" />
+    </group>
 </vector>
