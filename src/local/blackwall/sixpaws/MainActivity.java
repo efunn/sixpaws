@@ -18,6 +18,7 @@ import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
@@ -570,6 +571,8 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         closeCamera();
         stopBackgroundThread();
+        // A photo that hadn't arrived yet never will, so let the shutter work again.
+        finishCapture();
         super.onPause();
     }
 
@@ -1014,6 +1017,7 @@ public final class MainActivity extends Activity {
     private void onStillFrame(ImageReader reader) {
         Image image = reader.acquireLatestImage();
         if (image == null) {
+            runOnUiThread(this::finishCapture);
             return;
         }
         Bitmap finalBitmap;
@@ -1123,14 +1127,27 @@ public final class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 33 && torchStrengthSupported && torchOn) {
                 stillBuilder.set(CaptureRequest.FLASH_STRENGTH_LEVEL, torchLevel);
             }
-            captureSession.capture(stillBuilder.build(), null, bgHandler);
+            captureSession.capture(stillBuilder.build(), new CameraCaptureSession.CaptureCallback() {
+                @Override
+                public void onCaptureFailed(CameraCaptureSession session, CaptureRequest request,
+                                            CaptureFailure failure) {
+                    runOnUiThread(() -> {
+                        finishCapture();
+                        setStatus("Couldn't capture a photo.");
+                    });
+                }
+            }, bgHandler);
         } catch (CameraAccessException e) {
-            captureInProgress = false;
             runOnUiThread(() -> {
-                shutterButton.setEnabled(true);
+                finishCapture();
                 setStatus("Couldn't capture a photo.");
             });
         }
+    }
+
+    private void finishCapture() {
+        captureInProgress = false;
+        shutterButton.setEnabled(true);
     }
 
     private void savePhoto(Bitmap bitmap) {
@@ -1139,8 +1156,7 @@ public final class MainActivity extends Activity {
         final boolean finalSaved = saved;
         final Uri finalUri = lastInsertedUri;
         runOnUiThread(() -> {
-            captureInProgress = false;
-            shutterButton.setEnabled(true);
+            finishCapture();
             if (finalSaved) {
                 lastPhotoUri = finalUri;
                 thumbnailView.setImageBitmap(
@@ -1174,7 +1190,8 @@ public final class MainActivity extends Activity {
             }
             try (OutputStream out = getContentResolver().openOutputStream(uri)) {
                 if (out == null || !bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
-                    return false;
+                    // The catch below removes the unfinished entry.
+                    throw new IOException("Couldn't write the photo");
                 }
             }
             ContentValues done = new ContentValues();
