@@ -1,3 +1,5 @@
 # RESERVED
 
 docs/traces
+build/
+.phone.env

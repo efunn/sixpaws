@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">SixPaws</string>
+    <string name="shutter_description">Capture photo</string>
+    <string name="thumbnail_description">Last photo</string>
+    <string name="torch_description">Flashlight toggle</string>
+    <string name="torch_slider_description">Flashlight brightness</string>
+    <string name="permission_denied">Camera access is required to use SixPaws.</string>
+    <string name="save_failed">Couldn\'t save photo — storage may be full.</string>
+    <string name="intensity_slider_description">Filter intensity</string>
+    <string name="focus_slider_description">Manual focus distance</string>
+    <string name="curve_reset_label">Reset</string>
+</resources>

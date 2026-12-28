@@ -1,0 +1,11 @@
+<resources>
+    <color name="app_deep_background">#0C1015</color>
+    <color name="app_background">#0F1318</color>
+    <color name="app_surface">#141B22</color>
+    <color name="app_foreground">#EDF3F8</color>
+    <color name="app_muted">#9BA9B7</color>
+    <color name="app_accent">#28B39A</color>
+    <color name="app_warm">#F08A4B</color>
+    <color name="icon_background">#000000</color>
+    <color name="icon_foreground">#E8291C</color>
+</resources>
