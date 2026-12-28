@@ -168,6 +168,13 @@ public final class MainActivity extends Activity {
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.rgb(8, 10, 13));
+        // root.setPadding(...) below (from window insets) otherwise clips any
+        // drawing that strays into that padding, e.g. if the curve panel's
+        // computed height runs a few px past the available space above the
+        // status/nav bar insets — exactly the kind of small, consistent
+        // top-edge crop being seen on every pill.
+        root.setClipToPadding(false);
+        root.setClipChildren(false);
 
         previewView = new PreviewView(this);
         root.addView(previewView, new FrameLayout.LayoutParams(
@@ -232,6 +239,8 @@ public final class MainActivity extends Activity {
 
         LinearLayout outerBottom = new LinearLayout(this);
         outerBottom.setOrientation(LinearLayout.VERTICAL);
+        outerBottom.setClipChildren(false);
+        outerBottom.setClipToPadding(false);
         FrameLayout.LayoutParams outerLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         outerLp.gravity = Gravity.BOTTOM;
@@ -354,6 +363,8 @@ public final class MainActivity extends Activity {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        panel.setClipChildren(false);
+        panel.setClipToPadding(false);
         int panelPad = (int) (12 * density);
         panel.setPadding(panelPad, panelPad, panelPad, panelPad);
         panel.setVisibility(View.GONE);
@@ -364,6 +375,9 @@ public final class MainActivity extends Activity {
         // Same baseline-alignment fix as topRightRow: without this, each
         // pill's rounded background gets its top edge clipped by a few px.
         tabsRow.setBaselineAligned(false);
+        tabsRow.setClipChildren(false);
+        tabsRow.setClipToPadding(false);
+        tabsRow.setPadding(0, (int) (6 * density), 0, 0);
         tabsRow.setGravity(Gravity.CENTER);
         String[] tabNames = {"RGB", "R", "G", "B"};
         int[] channels = {CurveEditorView.MASTER, CurveEditorView.RED, CurveEditorView.GREEN, CurveEditorView.BLUE};
@@ -410,6 +424,8 @@ public final class MainActivity extends Activity {
 
         android.widget.HorizontalScrollView tabsScroll = new android.widget.HorizontalScrollView(this);
         tabsScroll.setHorizontalScrollBarEnabled(false);
+        tabsScroll.setClipChildren(false);
+        tabsScroll.setClipToPadding(false);
         // fillViewport only sets a *minimum* width equal to the viewport, so
         // the row still centers when it fits, but can still grow wider than
         // the screen (and scroll) if it doesn't.
