@@ -83,6 +83,51 @@ public final class Filters {
         }
     }
 
+    /** Lays a partly see-through picture over the pixels at left, top. */
+    static void overlay(int[] pixels, int width, int[] over, int left, int top, int overWidth, int overHeight) {
+        for (int row = 0; row < overHeight; row++) {
+            int at = (top + row) * width + left;
+            int from = row * overWidth;
+            for (int end = from + overWidth; from < end; from++, at++) {
+                int o = over[from];
+                int alpha = o >>> 24;
+                if (alpha == 255) {
+                    pixels[at] = o;
+                } else if (alpha != 0) {
+                    int p = pixels[at];
+                    int rest = 255 - alpha;
+                    pixels[at] = 0xFF000000
+                            | ((((o >>> 16) & 0xFF) * alpha + ((p >>> 16) & 0xFF) * rest) / 255 << 16)
+                            | ((((o >>> 8) & 0xFF) * alpha + ((p >>> 8) & 0xFF) * rest) / 255 << 8)
+                            | (((o & 0xFF) * alpha + (p & 0xFF) * rest) / 255);
+                }
+            }
+        }
+    }
+
+    /** Converts to video color (BT.709, limited range) with one U and V for
+     * every 2x2 pixels. Width and height must be even. */
+    static void argbToYuv(int[] pixels, int width, int height, byte[] y, byte[] u, byte[] v) {
+        // The weights are out of 65536.
+        for (int i = 0; i < width * height; i++) {
+            int p = pixels[i];
+            int r = (p >>> 16) & 0xFF, g = (p >>> 8) & 0xFF, b = p & 0xFF;
+            y[i] = (byte) ((11966 * r + 40254 * g + 4064 * b + (16 << 16) + 32768) >> 16);
+        }
+        int to = 0;
+        for (int row = 0; row < height; row += 2) {
+            int at = row * width;
+            for (int end = at + width; at < end; at += 2) {
+                int p1 = pixels[at], p2 = pixels[at + 1], p3 = pixels[at + width], p4 = pixels[at + width + 1];
+                int r = ((p1 >>> 16) & 0xFF) + ((p2 >>> 16) & 0xFF) + ((p3 >>> 16) & 0xFF) + ((p4 >>> 16) & 0xFF);
+                int g = ((p1 >>> 8) & 0xFF) + ((p2 >>> 8) & 0xFF) + ((p3 >>> 8) & 0xFF) + ((p4 >>> 8) & 0xFF);
+                int b = (p1 & 0xFF) + (p2 & 0xFF) + (p3 & 0xFF) + (p4 & 0xFF);
+                u[to] = (byte) ((-6596 * r - 22189 * g + 28785 * b + (128 << 18) + 131072) >> 18);
+                v[to++] = (byte) ((28784 * r - 26145 * g - 2639 * b + (128 << 18) + 131072) >> 18);
+            }
+        }
+    }
+
     private static int clamp(int v) {
         return v < 0 ? 0 : (v > 255 ? 255 : v);
     }

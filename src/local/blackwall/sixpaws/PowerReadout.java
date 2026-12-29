@@ -22,7 +22,7 @@ import java.util.Locale;
  * processor time per frame, and what the whole phone draws from the battery
  * (screen and everything else included). Second line: how often the window is
  * redrawn, the processor and graphics chip time each redraw takes, and the
- * screen's refresh rate. Does nothing while hidden.
+ * screen's refresh rate. Last, what the lens says about its focus. Does nothing while hidden.
  */
 public final class PowerReadout extends TextView {
     private static final int INTERVAL_MS = 1000;
@@ -34,6 +34,7 @@ public final class PowerReadout extends TextView {
     private int frames = 0;
     private long frameNanos = 0;
     private long since = 0;
+    private volatile String focus = "";
 
     private final Window window;
     private final Window.OnFrameMetricsAvailableListener redrawListener = this::countRedraw;
@@ -112,6 +113,11 @@ public final class PowerReadout extends TextView {
     }
 
     /** Called from the camera thread. */
+    public void setFocus(String text) {
+        focus = text;
+    }
+
+    /** Called from the camera thread. */
     public synchronized void countFrame(long nanos) {
         frames++;
         frameNanos += nanos;
@@ -131,7 +137,7 @@ public final class PowerReadout extends TextView {
     private void update() {
         float[] speed = takeFrames();
         String text = String.format(Locale.US, "%.0f fps, %.1f ms per frame, %s", speed[0], speed[1], power())
-                + "\n" + takeRedraws(speed[2]);
+                + "\n" + takeRedraws(speed[2]) + "\n" + focus;
         setText(text);
         Log.i("SixPaws", text);
         postDelayed(update, INTERVAL_MS);

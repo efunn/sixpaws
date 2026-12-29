@@ -13,4 +13,7 @@
     <string name="curve_reset_label">Reset</string>
     <string name="delete_point_description">Delete the ringed control point</string>
     <string name="presets_description">Curve presets</string>
+    <string name="banana_description">Banana for scale</string>
+    <string name="stop_recording_description">Stop recording</string>
+    <string name="recording_failed">Couldn\'t record the video.</string>
 </resources>

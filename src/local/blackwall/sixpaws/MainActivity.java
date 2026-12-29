@@ -12,6 +12,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
@@ -22,6 +23,8 @@ import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
@@ -32,16 +35,19 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.util.Log;
 import android.util.Size;
 import android.util.SizeF;
 import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.Surface;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -66,6 +72,11 @@ public final class MainActivity extends Activity {
     /** Room beside the curve editor for the delete button and the presets. */
     private static final int CURVE_SIDE_DP = 64;
     private static final int INTENSITY_TOP_DP = 48;
+    private static final int SHUTTER_SWIPE_DP = 32;
+    private static final int BANANA_BUTTON_DP = 40;
+    private static final int BANANA_MARGIN_DP = 4;
+    /** Corner space the banana keeps clear of, for its button and distance. */
+    private static final int BANANA_CORNER_DP = 52;
     /** How much of the focus slider goes to far distances. 1 spreads it evenly
      * in diopters (1 / meters); higher gives finer control near infinity. */
     private static final float FOCUS_CURVE = 2f;
@@ -81,13 +92,17 @@ public final class MainActivity extends Activity {
         final float minFocusDistance;
         /** How wide it sees, in degrees along the sensor's long side. */
         final float viewAngle;
+        /** The camera whose focal length and sensor these are, or null. */
+        final CameraCharacteristics optics;
 
         /** mainReach is the main lens's {@link #reach}, or 0 if unknown. */
-        Lens(String physicalId, float ratio, float maxDigitalZoom, float minFocusDistance, float mainReach) {
+        Lens(String physicalId, float ratio, float maxDigitalZoom, float minFocusDistance, float mainReach,
+             CameraCharacteristics optics) {
             this.physicalId = physicalId;
             this.ratio = ratio;
             this.maxDigitalZoom = maxDigitalZoom;
             this.minFocusDistance = minFocusDistance;
+            this.optics = optics;
             this.viewAngle = mainReach > 0f
                     ? (float) Math.toDegrees(2 * Math.atan(1 / (2 * mainReach * ratio))) : 70f;
         }
@@ -101,7 +116,7 @@ public final class MainActivity extends Activity {
     private boolean zoomRatioSupported = false;
     private float minZoomRatio = 1f;
     private List<Lens> lenses = new ArrayList<>();
-    private volatile Lens lens = new Lens(null, 1f, 1f, 0f, 0f);
+    private volatile Lens lens = new Lens(null, 1f, 1f, 0f, 0f, null);
     /** Set if the phone refuses to lock onto a lens. */
     private boolean lensLockRefused = false;
     private volatile boolean lensSwitching = false;
@@ -127,10 +142,14 @@ public final class MainActivity extends Activity {
     private volatile float currentFocusDistance = 0f;
     private volatile int currentFilter = Filters.NORMAL;
     private volatile boolean captureInProgress = false;
-    private boolean fullSurface = false;
+    private volatile boolean fullSurface = false;
     /** Width / height to crop the photo being taken to, or 0 to keep all of it. */
     private volatile float stillCropAspect = 0f;
+    /** The banana to put in the photo being taken, or null. */
+    private volatile Banana.Placement stillBanana;
+    /** The latest photo or video. */
     private Uri lastPhotoUri;
+    private String lastPhotoType = "image/jpeg";
     private Uri lastInsertedUri;
     // Reused for every preview frame: one bitmap on screen, one on its way, one
     // being filled in.
@@ -148,6 +167,18 @@ public final class MainActivity extends Activity {
     private int curveActiveChannel = CurveEditorView.MASTER;
 
     private PreviewView previewView;
+    private Banana banana;
+    private volatile boolean bananaOn = false;
+    /** Where it was in the latest preview frame, or null. */
+    private volatile Banana.Placement bananaPlacement;
+    private TextView bananaNote;
+    private TextView recordingLabel;
+    /** True from the swipe until the video is saved. */
+    private boolean recording = false;
+    /** Only the camera thread sets this. */
+    private volatile VideoRecorder recorder;
+    private Uri recordingUri;
+    private ParcelFileDescriptor recordingFile;
     private TextView statusText;
     private View shutterButton;
     private ImageView thumbnailView;
@@ -185,6 +216,7 @@ public final class MainActivity extends Activity {
         cameraManager = (CameraManager) getSystemService(CAMERA_SERVICE);
 
         curvePresets = new CurvePresets(getSharedPreferences("curves", MODE_PRIVATE));
+        banana = new Banana(this);
         buildUi();
         wireGestures();
 
@@ -211,8 +243,8 @@ public final class MainActivity extends Activity {
         return view;
     }
 
-    /** A button that can always be tapped but only shows its icon while on. */
-    private ImageView createHiddenToggle(int icon, int description) {
+    /** A button whose icon says whether it's on. Some icons are blank when off. */
+    private ImageView createToggle(int icon, int description) {
         ImageView toggle = new ImageView(this);
         toggle.setImageResource(icon);
         toggle.setScaleType(ImageView.ScaleType.CENTER);
@@ -332,6 +364,33 @@ public final class MainActivity extends Activity {
         intensityEdgeLp.topMargin = (int) (INTENSITY_TOP_DP * density);
         root.addView(intensityEdgeSlider, intensityEdgeLp);
 
+        ImageView bananaToggle = createToggle(R.drawable.button_banana, R.string.banana_description);
+        bananaToggle.setOnClickListener(v -> {
+            bananaOn = !bananaOn;
+            bananaToggle.setActivated(bananaOn);
+            updateBananaNote();
+        });
+        int bananaButtonSize = (int) (BANANA_BUTTON_DP * density);
+        FrameLayout.LayoutParams bananaLp = new FrameLayout.LayoutParams(
+                bananaButtonSize, bananaButtonSize, Gravity.TOP | Gravity.RIGHT);
+        bananaLp.topMargin = (int) (BANANA_MARGIN_DP * density);
+        bananaLp.rightMargin = (int) (BANANA_MARGIN_DP * density);
+        root.addView(bananaToggle, bananaLp);
+
+        // The banana's distance, under its button.
+        bananaNote = new TextView(this);
+        bananaNote.setTextColor(Color.WHITE);
+        bananaNote.setShadowLayer(4f, 0f, 1f, Color.BLACK);
+        bananaNote.setTextSize(13);
+        bananaNote.setGravity(Gravity.CENTER);
+        bananaNote.setSingleLine(true);
+        bananaNote.setVisibility(View.GONE);
+        FrameLayout.LayoutParams noteLp = new FrameLayout.LayoutParams(
+                bananaButtonSize + 2 * bananaLp.rightMargin, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.RIGHT);
+        noteLp.topMargin = bananaLp.topMargin + bananaButtonSize - (int) (4 * density);
+        root.addView(bananaNote, noteLp);
+
         FrameLayout controlsRow = new FrameLayout(this);
         int controlsPad = (int) (18 * density);
         controlsRow.setPadding(controlsPad, controlsPad, controlsPad, controlsPad);
@@ -366,15 +425,31 @@ public final class MainActivity extends Activity {
         shutterButton.setContentDescription(getString(R.string.shutter_description));
         FrameLayout.LayoutParams shutterLp = (FrameLayout.LayoutParams) shutterButton.getLayoutParams();
         shutterLp.gravity = Gravity.CENTER;
-        shutterButton.setOnClickListener(v -> capturePhoto());
+        shutterButton.setOnClickListener(v -> {
+            if (recording) {
+                stopRecording();
+            } else {
+                capturePhoto();
+            }
+        });
+        shutterButton.setOnTouchListener(new SwipeLeftListener(SHUTTER_SWIPE_DP * density, this::startRecording));
         shutterButton.setOnLongClickListener(v -> {
             powerReadout.toggle();
             return true;
         });
         controlsRow.addView(shutterButton);
 
+        // Inside the shutter while recording.
+        recordingLabel = new TextView(this);
+        recordingLabel.setTextColor(Color.WHITE);
+        recordingLabel.setTextSize(16);
+        recordingLabel.setGravity(Gravity.CENTER);
+        recordingLabel.setVisibility(View.GONE);
+        controlsRow.addView(recordingLabel, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+
         // Halfway between the thumbnail and the shutter.
-        fullSurfaceToggle = createHiddenToggle(R.drawable.button_full_surface, R.string.full_surface_description);
+        fullSurfaceToggle = createToggle(R.drawable.button_full_surface, R.string.full_surface_description);
         FrameLayout.LayoutParams fullSurfaceLp = new FrameLayout.LayoutParams(
                 (int) (48 * density), (int) (48 * density));
         fullSurfaceLp.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
@@ -420,7 +495,7 @@ public final class MainActivity extends Activity {
         });
         torchColumn.addView(torchSlider);
 
-        torchToggle = createHiddenToggle(R.drawable.button_flashlight, R.string.torch_description);
+        torchToggle = createToggle(R.drawable.button_flashlight, R.string.torch_description);
         LinearLayout.LayoutParams toggleLp = new LinearLayout.LayoutParams(
                 (int) (48 * density), (int) (48 * density));
         toggleLp.topMargin = (int) (8 * density);
@@ -681,6 +756,40 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** Runs an action on a swipe left, which then no longer counts as a tap or
+     * long press. */
+    private static final class SwipeLeftListener implements View.OnTouchListener {
+        private final float distance;
+        private final Runnable action;
+        private float startX, startY;
+        private boolean swiped;
+
+        SwipeLeftListener(float distance, Runnable action) {
+            this.distance = distance;
+            this.action = action;
+        }
+
+        @Override
+        public boolean onTouch(View v, MotionEvent event) {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                startX = event.getX();
+                startY = event.getY();
+                swiped = false;
+            } else if (!swiped && event.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                float left = startX - event.getX();
+                if (left > distance && left > Math.abs(event.getY() - startY)) {
+                    swiped = true;
+                    MotionEvent cancel = MotionEvent.obtain(event);
+                    cancel.setAction(MotionEvent.ACTION_CANCEL);
+                    v.onTouchEvent(cancel);
+                    cancel.recycle();
+                    action.run();
+                }
+            }
+            return swiped;
+        }
+    }
+
     private void wireGestures() {
         gestureDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
@@ -757,6 +866,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         powerReadout.pause();
+        stopRecording();
         closeCamera();
         stopBackgroundThread();
         // A photo that hadn't arrived yet never will, so let the shutter work again.
@@ -886,7 +996,7 @@ public final class MainActivity extends Activity {
                     }
                     float focalLength = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)[0];
                     Lens candidate = new Lens(id, reach / mainReach,
-                            Math.min(MAX_USABLE_ZOOM, zoom.getUpper()), closestFocus(c), mainReach);
+                            Math.min(MAX_USABLE_ZOOM, zoom.getUpper()), closestFocus(c), mainReach, c);
                     Lens existing = byFocalLength.get(focalLength);
                     if (existing == null || candidate.ratio < existing.ratio) {
                         byFocalLength.put(focalLength, candidate);
@@ -900,9 +1010,9 @@ public final class MainActivity extends Activity {
             float closest = closestFocus(characteristics);
             float digital = Math.min(MAX_USABLE_ZOOM, maxZoom);
             if (zoomRatioSupported && minZoomRatio < 0.95f) {
-                found.add(new Lens(null, minZoomRatio, digital, closest, mainReach));
+                found.add(new Lens(null, minZoomRatio, digital, closest, mainReach, characteristics));
             }
-            found.add(new Lens(null, 1f, digital, closest, mainReach));
+            found.add(new Lens(null, 1f, digital, closest, mainReach, characteristics));
         }
         for (Lens l : found) {
             Log.i(TAG, "Lens " + l.physicalId + ": " + l.ratio + "x, closest focus " + l.minFocusDistance);
@@ -1214,7 +1324,7 @@ public final class MainActivity extends Activity {
         }
         Log.e(TAG, "Phone refused to lock onto lens " + lens.physicalId);
         lensLockRefused = true;
-        lens = new Lens(null, 1f, 1f, 0f, 0f);
+        lens = new Lens(null, 1f, 1f, 0f, 0f, null);
         closeCamera();
         tryOpenCamera();
         setStatus("This phone won't lock onto a lens.");
@@ -1223,7 +1333,7 @@ public final class MainActivity extends Activity {
     private void startRepeatingPreview() {
         try {
             previewBuilder = newRequest(CameraDevice.TEMPLATE_PREVIEW, previewReader.getSurface());
-            captureSession.setRepeatingRequest(previewBuilder.build(), null, bgHandler);
+            captureSession.setRepeatingRequest(previewBuilder.build(), focusReporter, bgHandler);
             runOnUiThread(() -> {
                 torchSlider.setMax(Math.max(1, maxTorchLevel - 1));
                 torchSlider.setProgress(Math.max(0, torchLevel - 1));
@@ -1258,6 +1368,12 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** Width / height of the part of the picture that's kept, or 0 for all of it. */
+    private float cropAspect() {
+        return fullSurface || previewView.getHeight() == 0
+                ? 0f : previewView.getWidth() / (float) previewView.getHeight();
+    }
+
     private Rect computeCropRect(float zoom) {
         int cropW = (int) (sensorArraySize.width() / zoom);
         int cropH = (int) (sensorArraySize.height() / zoom);
@@ -1279,7 +1395,7 @@ public final class MainActivity extends Activity {
         }
         try {
             setZoom(previewBuilder);
-            captureSession.setRepeatingRequest(previewBuilder.build(), null, bgHandler);
+            captureSession.setRepeatingRequest(previewBuilder.build(), focusReporter, bgHandler);
         } catch (CameraAccessException e) {
             setStatus("Couldn't change zoom.");
         }
@@ -1296,7 +1412,7 @@ public final class MainActivity extends Activity {
         }
         try {
             setFocus(previewBuilder);
-            captureSession.setRepeatingRequest(previewBuilder.build(), null, bgHandler);
+            captureSession.setRepeatingRequest(previewBuilder.build(), focusReporter, bgHandler);
         } catch (CameraAccessException e) {
             setStatus("Couldn't change focus.");
         }
@@ -1310,6 +1426,158 @@ public final class MainActivity extends Activity {
         }
     }
 
+    // ------------------------------------------------------------- Banana --
+
+    /** Where the banana goes in a frame cropped to aspect, or null if there
+     * isn't one. Runs for every frame, so it follows zoom, focus and lens. */
+    private Banana.Placement placeBanana(float aspect) {
+        float meter = bananaOn ? framePixelsPerMeter() : 0f;
+        float viewWidth = previewView.getWidth(), viewHeight = previewView.getHeight();
+        if (meter <= 0f || viewWidth <= 0f || viewHeight <= 0f) {
+            return null;
+        }
+        boolean sideways = rotationDegrees % 180 != 0;
+        RectF picture = Banana.picture(
+                sideways ? previewSizeCache.getHeight() : previewSizeCache.getWidth(),
+                sideways ? previewSizeCache.getWidth() : previewSizeCache.getHeight(), aspect);
+        // The picture's size on screen, to keep the banana clear of its button.
+        float scale = Math.min(viewWidth / picture.width(), viewHeight / picture.height());
+        float width = picture.width() * scale;
+        float density = getResources().getDisplayMetrics().density;
+        float button = BANANA_CORNER_DP * density
+                - Math.max((viewWidth - width) / 2f, (viewHeight - picture.height() * scale) / 2f);
+        return banana.place(meter / picture.width(), 2 * BANANA_MARGIN_DP * density / width, button / width);
+    }
+
+    /** At most four characters, to fit under the banana button. */
+    private static String shortDistance(float meters) {
+        if (meters < 0.995f) {
+            return Math.round(meters * 100f) + "cm";
+        }
+        return meters < 9.95f ? String.format(java.util.Locale.US, "%.1fm", meters) : Math.round(meters) + "m";
+    }
+
+    /** Shows how far away the banana is: the focus distance, up to where it
+     * stops. Marked ~ if the lens doesn't know its distances well. */
+    private void updateBananaNote() {
+        String note = "";
+        if (bananaOn && lens.optics != null) {
+            Integer calibration = lens.optics.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION);
+            boolean guess = calibration == null
+                    || calibration == CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED;
+            float diopters = bananaDiopters();
+            note = diopters <= 0f ? "?" : (guess ? "~" : "") + shortDistance(1f / diopters);
+        }
+        if (!note.contentEquals(bananaNote.getText())) {
+            bananaNote.setText(note);
+            bananaNote.setVisibility(note.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    /** Tells the readout what the lens says it's really doing, to check the
+     * banana's size against. */
+    private final CameraCaptureSession.CaptureCallback focusReporter = new CameraCaptureSession.CaptureCallback() {
+        @Override
+        public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request,
+                                       TotalCaptureResult total) {
+            Lens l = lens;
+            if (!powerReadout.isShown() || l.optics == null) {
+                return;
+            }
+            CaptureResult result = total;
+            if (l.physicalId != null && Build.VERSION.SDK_INT >= 28) {
+                CaptureResult own = total.getPhysicalCameraResults().get(l.physicalId);
+                result = own != null ? own : total;
+            }
+            Float actual = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
+            Integer calibration = l.optics.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION);
+            float[] focalLengths = l.optics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            SizeF sensor = l.optics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            Size allPixels = l.optics.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+            float[] intrinsics = Build.VERSION.SDK_INT >= 28
+                    ? result.get(CaptureResult.LENS_INTRINSIC_CALIBRATION) : null;
+            // The lens to sensor distance the phone works with, in mm.
+            String effective = intrinsics == null || sensor == null || allPixels == null ? "?"
+                    : String.format(java.util.Locale.US, "%.2f", intrinsics[0] * sensor.getWidth() / allPixels.getWidth());
+            powerReadout.setFocus(String.format(java.util.Locale.US,
+                    "focus %s asked, %s actual, %s\nsharp from %s to %s\nf %.2f mm, effective %s mm",
+                    centimeters(currentFocusDistance), actual == null ? "?" : centimeters(actual),
+                    calibration == null ? "no calibration info" : calibration == 0 ? "uncalibrated"
+                            : calibration == 1 ? "approximate" : "calibrated",
+                    centimeters(currentFocusDistance + sharpDiopters()),
+                    centimeters(currentFocusDistance - sharpDiopters()),
+                    focalLengths == null ? 0f : focalLengths[0], effective));
+        }
+    };
+
+    private static String centimeters(float diopters) {
+        return diopters <= 0f ? "infinity" : String.format(java.util.Locale.US, "%.1f cm", 100f / diopters);
+    }
+
+    /** How many preview pixels something a meter long covers at the banana's
+     * distance, or 0 if that's infinitely far or unknown. */
+    private float framePixelsPerMeter() {
+        float focal = focalMeters();
+        float pixel = framePixelMeters();
+        float diopters = bananaDiopters();
+        if (focal <= 0f || pixel <= 0f || diopters <= 0f) {
+            return 0f;
+        }
+        // Thin lens: size on the sensor over real size = f / (distance - f).
+        return focal * diopters / (1f - focal * diopters) / pixel;
+    }
+
+    /** The focus distance, but no farther than the point that's still sharp
+     * when focused at infinity. That point is sharp at every setting beyond it,
+     * so a banana there always belongs in the picture. In diopters, 0 if unknown. */
+    private float bananaDiopters() {
+        return manualFocusSupported ? Math.max(currentFocusDistance, sharpDiopters()) : 0f;
+    }
+
+    /** How far from the focus distance things still look sharp, in diopters
+     * either way: 1 / the hyperfocal distance. Sharp means a point blurs to no
+     * more than one preview pixel. 0 if unknown. */
+    private float sharpDiopters() {
+        float focal = focalMeters();
+        float pixel = framePixelMeters();
+        float[] apertures = lens.optics == null ? null
+                : lens.optics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
+        if (focal <= 0f || pixel <= 0f || apertures == null || apertures.length == 0 || apertures[0] <= 0f) {
+            return 0f;
+        }
+        return 1f / (focal * focal / (apertures[0] * pixel) + focal);
+    }
+
+    private float focalMeters() {
+        float[] focalLengths = lens.optics == null ? null
+                : lens.optics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        return focalLengths == null || focalLengths.length == 0 ? 0f : focalLengths[0] / 1000f;
+    }
+
+    /** How much of the sensor one preview pixel covers, or 0 if unknown. */
+    private float framePixelMeters() {
+        CameraCharacteristics c = lens.optics;
+        if (c == null) {
+            return 0f;
+        }
+        SizeF sensor = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        Size allPixels = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+        Rect usedPixels = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (sensor == null || allPixels == null || usedPixels == null) {
+            return 0f;
+        }
+        // The preview is the biggest part of the sensor with its shape, less
+        // whatever digital zoom crops away.
+        float sensorPixel = sensor.getWidth() / 1000f / allPixels.getWidth();
+        float sensorPixelsPerFramePixel = Math.min(
+                usedPixels.width() / (float) previewSizeCache.getWidth(),
+                usedPixels.height() / (float) previewSizeCache.getHeight());
+        float zoom = zoomRatioSupported && lens.physicalId == null ? effectiveZoomRatio() : currentZoom;
+        return sensorPixel * sensorPixelsPerFramePixel / zoom;
+    }
+
+    // --------------------------------------------------------- Flashlight --
+
     private void applyTorch() {
         if (previewBuilder == null || captureSession == null) {
             runOnUiThread(this::updateTorchUi);
@@ -1317,7 +1585,7 @@ public final class MainActivity extends Activity {
         }
         try {
             setTorch(previewBuilder);
-            captureSession.setRepeatingRequest(previewBuilder.build(), null, bgHandler);
+            captureSession.setRepeatingRequest(previewBuilder.build(), focusReporter, bgHandler);
         } catch (CameraAccessException e) {
             setStatus("Flashlight unavailable.");
         }
@@ -1353,7 +1621,9 @@ public final class MainActivity extends Activity {
                     previewBitmaps[i] = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                 }
             }
-            runFilter(image, previewPixels);
+            float aspect = cropAspect();
+            bananaPlacement = placeBanana(aspect);
+            runFilter(image, previewPixels, aspect, bananaPlacement);
             nextPreviewBitmap = (nextPreviewBitmap + 1) % previewBitmaps.length;
             Bitmap bitmap = previewBitmaps[nextPreviewBitmap];
             bitmap.setPixels(previewPixels, 0, width, 0, 0, width, height);
@@ -1361,8 +1631,18 @@ public final class MainActivity extends Activity {
             previewFrameWaiting = true;
             runOnUiThread(() -> {
                 previewView.setFrame(bitmap, rotationDegrees);
+                updateBananaNote();
+                updateRecordingLabel();
                 previewFrameWaiting = false;
             });
+            if (recorder != null) {
+                try {
+                    recorder.add(bitmap, image.getTimestamp());
+                } catch (RuntimeException e) {
+                    Log.e(TAG, "Recording failed", e);
+                    finishRecording();
+                }
+            }
         } finally {
             image.close();
         }
@@ -1377,7 +1657,7 @@ public final class MainActivity extends Activity {
         Bitmap finalBitmap;
         try {
             int[] filtered = new int[image.getWidth() * image.getHeight()];
-            runFilter(image, filtered);
+            runFilter(image, filtered, stillCropAspect, stillBanana);
             Bitmap bitmap = Bitmap.createBitmap(filtered, image.getWidth(), image.getHeight(), Bitmap.Config.ARGB_8888);
             finalBitmap = cropToAspect(rotateBitmap(bitmap, rotationDegrees), stillCropAspect);
         } finally {
@@ -1386,14 +1666,17 @@ public final class MainActivity extends Activity {
         savePhoto(finalBitmap);
     }
 
-    /** Fills pixels with the camera image, filtered. */
-    private void runFilter(Image image, int[] pixels) {
+    /** Fills pixels with the camera image, banana and all, filtered. */
+    private void runFilter(Image image, int[] pixels, float aspect, Banana.Placement placement) {
         int filterId = currentFilter;
         Image.Plane[] planes = image.getPlanes();
         Filters.yuvToArgb(planes[0].getBuffer(), planes[0].getRowStride(), planes[0].getPixelStride(),
                 planes[1].getBuffer(), planes[2].getBuffer(),
                 planes[1].getRowStride(), planes[1].getPixelStride(),
                 image.getWidth(), image.getHeight(), pixels);
+        if (placement != null) {
+            banana.drawInto(pixels, image.getWidth(), image.getHeight(), rotationDegrees, aspect, placement);
+        }
         int[][] luts = curveEditorView.getCurves().lut;
         Filters.apply(filterId, pixels, image.getWidth(), image.getHeight(),
                 filterIntensity[filterId], EDGE_FREQUENCY, luts[CurveEditorView.MASTER],
@@ -1423,13 +1706,13 @@ public final class MainActivity extends Activity {
     // ------------------------------------------------------------ Capture --
 
     private void capturePhoto() {
-        if (captureInProgress || cameraDevice == null || captureSession == null) {
+        if (recording || captureInProgress || cameraDevice == null || captureSession == null) {
             return;
         }
         captureInProgress = true;
         shutterButton.setEnabled(false);
-        stillCropAspect = fullSurface || previewView.getHeight() == 0
-                ? 0f : previewView.getWidth() / (float) previewView.getHeight();
+        stillCropAspect = cropAspect();
+        stillBanana = bananaPlacement;
         try {
             CaptureRequest.Builder stillBuilder =
                     newRequest(CameraDevice.TEMPLATE_STILL_CAPTURE, stillReader.getSurface());
@@ -1456,6 +1739,116 @@ public final class MainActivity extends Activity {
         shutterButton.setEnabled(true);
     }
 
+    // ---------------------------------------------------------- Recording --
+
+    private void startRecording() {
+        if (recording || captureInProgress || captureSession == null || bgHandler == null) {
+            return;
+        }
+        recording = true;
+        shutterButton.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        ((GradientDrawable) shutterButton.getBackground()).setColor(Color.rgb(200, 30, 30));
+        shutterButton.setContentDescription(getString(R.string.stop_recording_description));
+        recordingLabel.setText("0:00");
+        recordingLabel.setVisibility(View.VISIBLE);
+        // The video can't change shape partway through.
+        fullSurfaceToggle.setEnabled(false);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        float aspect = cropAspect();
+        bgHandler.post(() -> {
+            try {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Video.Media.DISPLAY_NAME, "sixpaws_" + System.currentTimeMillis() + ".mp4");
+                values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/sixpaws");
+                values.put(MediaStore.Video.Media.IS_PENDING, 1);
+                recordingUri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+                recordingFile = recordingUri == null ? null
+                        : getContentResolver().openFileDescriptor(recordingUri, "rw");
+                if (recordingFile == null) {
+                    throw new IOException("Couldn't create the video file");
+                }
+                recorder = new VideoRecorder(recordingFile.getFileDescriptor(),
+                        previewSizeCache.getWidth(), previewSizeCache.getHeight(), rotationDegrees, aspect);
+            } catch (IOException | RuntimeException e) {
+                Log.e(TAG, "Couldn't start recording", e);
+                finishRecording();
+            }
+        });
+    }
+
+    private void stopRecording() {
+        if (!recording || !shutterButton.isEnabled()) {
+            return;
+        }
+        shutterButton.setEnabled(false);
+        bgHandler.post(this::finishRecording);
+    }
+
+    /** Saves the video, or clears up if there isn't one. On the camera thread. */
+    private void finishRecording() {
+        VideoRecorder finished = recorder;
+        Uri uri = recordingUri;
+        recorder = null;
+        recordingUri = null;
+        boolean saved = finished != null && finished.finish();
+        try {
+            if (recordingFile != null) {
+                recordingFile.close();
+            }
+            if (saved) {
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Video.Media.IS_PENDING, 0);
+                getContentResolver().update(uri, done, null, null);
+            } else if (uri != null) {
+                getContentResolver().delete(uri, null, null);
+            }
+        } catch (IOException | RuntimeException e) {
+            Log.e(TAG, "Couldn't save the video", e);
+            saved = false;
+        }
+        recordingFile = null;
+        boolean good = saved;
+        runOnUiThread(() -> {
+            if (!recording) {
+                return; // It failed just as it was being stopped, and was already dealt with.
+            }
+            recording = false;
+            shutterButton.setEnabled(true);
+            ((GradientDrawable) shutterButton.getBackground()).setColor(Color.TRANSPARENT);
+            shutterButton.setContentDescription(getString(R.string.shutter_description));
+            recordingLabel.setVisibility(View.GONE);
+            fullSurfaceToggle.setEnabled(true);
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            if (good) {
+                showLast(uri, "video/mp4", finished.getPicture());
+            } else {
+                setStatus(getString(R.string.recording_failed));
+            }
+        });
+    }
+
+    private void updateRecordingLabel() {
+        VideoRecorder current = recorder;
+        if (current == null) {
+            return;
+        }
+        long seconds = current.getMillis() / 1000;
+        String text = String.format(java.util.Locale.US, "%d:%02d", seconds / 60, seconds % 60);
+        if (!text.contentEquals(recordingLabel.getText())) {
+            recordingLabel.setText(text);
+        }
+    }
+
+    /** Puts the latest photo or video in the corner, to tap and open. */
+    private void showLast(Uri uri, String type, Bitmap picture) {
+        lastPhotoUri = uri;
+        lastPhotoType = type;
+        thumbnailView.setImageBitmap(Bitmap.createScaledBitmap(picture,
+                thumbnailView.getWidth() > 0 ? thumbnailView.getWidth() : 128,
+                thumbnailView.getHeight() > 0 ? thumbnailView.getHeight() : 128, true));
+    }
+
     private void savePhoto(Bitmap bitmap) {
         String name = "sixpaws_" + System.currentTimeMillis();
         boolean saved = saveViaMediaStore(bitmap, name);
@@ -1464,10 +1857,7 @@ public final class MainActivity extends Activity {
         runOnUiThread(() -> {
             finishCapture();
             if (finalSaved) {
-                lastPhotoUri = finalUri;
-                thumbnailView.setImageBitmap(
-                        Bitmap.createScaledBitmap(bitmap, thumbnailView.getWidth() > 0 ? thumbnailView.getWidth() : 128,
-                                thumbnailView.getHeight() > 0 ? thumbnailView.getHeight() : 128, true));
+                showLast(finalUri, "image/jpeg", bitmap);
             } else {
                 setStatus(getString(R.string.save_failed));
             }
@@ -1511,7 +1901,7 @@ public final class MainActivity extends Activity {
         }
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW);
-            intent.setDataAndType(lastPhotoUri, "image/jpeg");
+            intent.setDataAndType(lastPhotoUri, lastPhotoType);
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(intent);
         } catch (android.content.ActivityNotFoundException | SecurityException e) {
@@ -1519,41 +1909,50 @@ public final class MainActivity extends Activity {
         }
     }
 
-    /** Looks up the most recent SixPaws photo directly from MediaStore so the
-     * thumbnail and tap-to-open still work after the app restarts, instead of
-     * depending on an in-memory Uri from the current session only. */
+    /** Looks up the most recent SixPaws photo or video directly from MediaStore
+     * so the thumbnail and tap-to-open still work after the app restarts. */
     private void loadLastPhotoThumbnail() {
         bgHandler.post(() -> {
-            Uri uri = null;
+            long[] photo = newest(MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
+            // Thumbnails of videos need Android 10.
+            long[] video = Build.VERSION.SDK_INT >= 29 ? newest(MediaStore.Video.Media.EXTERNAL_CONTENT_URI) : null;
+            boolean isVideo = video != null && (photo == null || video[1] > photo[1]);
+            if (!isVideo && photo == null) {
+                return;
+            }
+            Uri uri = isVideo
+                    ? ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, video[0])
+                    : ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, photo[0]);
             Bitmap thumb = null;
-            String[] projection = {MediaStore.Images.Media._ID, MediaStore.Images.Media.RELATIVE_PATH};
-            String selection = MediaStore.Images.Media.RELATIVE_PATH + " LIKE ?";
-            String[] selectionArgs = {Environment.DIRECTORY_PICTURES + "/sixpaws%"};
-            String sortOrder = MediaStore.Images.Media.DATE_ADDED + " DESC";
-            try (Cursor cursor = getContentResolver().query(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, selection, selectionArgs, sortOrder)) {
-                if (cursor != null && cursor.moveToFirst()) {
-                    long id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID));
-                    uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
+            try {
+                if (isVideo) {
+                    thumb = getContentResolver().loadThumbnail(uri, new Size(512, 512), null);
+                } else {
                     try (InputStream in = getContentResolver().openInputStream(uri)) {
-                        if (in != null) {
-                            thumb = BitmapFactory.decodeStream(in);
-                        }
+                        thumb = in != null ? BitmapFactory.decodeStream(in) : null;
                     }
                 }
             } catch (IOException | SecurityException ignored) {
-                // Leave uri/thumb null; the thumbnail simply stays empty.
+                // The thumbnail simply stays empty.
             }
-            Uri finalUri = uri;
             Bitmap finalThumb = thumb;
-            if (finalUri != null && finalThumb != null) {
-                runOnUiThread(() -> {
-                    lastPhotoUri = finalUri;
-                    thumbnailView.setImageBitmap(Bitmap.createScaledBitmap(finalThumb,
-                            thumbnailView.getWidth() > 0 ? thumbnailView.getWidth() : 128,
-                            thumbnailView.getHeight() > 0 ? thumbnailView.getHeight() : 128, true));
-                });
+            if (finalThumb != null) {
+                runOnUiThread(() -> showLast(uri, isVideo ? "video/mp4" : "image/jpeg", finalThumb));
             }
         });
+    }
+
+    /** The id and date of the newest thing this app saved there, or null. */
+    private long[] newest(Uri collection) {
+        String[] columns = {MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATE_ADDED};
+        try (Cursor cursor = getContentResolver().query(collection, columns,
+                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?",
+                new String[]{Environment.DIRECTORY_PICTURES + "/sixpaws%"},
+                MediaStore.MediaColumns.DATE_ADDED + " DESC")) {
+            return cursor != null && cursor.moveToFirst()
+                    ? new long[]{cursor.getLong(0), cursor.getLong(1)} : null;
+        } catch (SecurityException e) {
+            return null;
+        }
     }
 }
