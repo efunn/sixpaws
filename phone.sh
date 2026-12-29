@@ -22,6 +22,16 @@ PACKAGE=$(sed -n 's/^package=//p' blackwall-app.properties)
 REMOTE='projects/sixpaws-laptop' # where laptop builds go, under the phone's home folder
 PHONE_PROJECT='projects/sixpaws' # the phone's own copy, only ever read
 
+# For when a command on the phone failed. ssh itself fails with 255.
+phone_failed() {
+    if [ "$1" = 255 ]; then
+        echo "Couldn't connect to the phone. Is Wishware open on it?" >&2
+    else
+        echo "Connected, but couldn't read $PHONE_PROJECT on the phone." >&2
+    fi
+    exit 1
+}
+
 on_phone() { ssh -p "$PHONE_PORT" -o ConnectTimeout=10 "$PHONE_HOST" "$@"; }
 
 check() {
@@ -45,8 +55,8 @@ check() {
 # Prints what the phone's own project has that this folder doesn't. Fails if anything.
 phone_is_ahead() {
     local head dirty
-    head=$(on_phone "git -C $PHONE_PROJECT rev-parse HEAD")
-    dirty=$(on_phone "git -C $PHONE_PROJECT status --porcelain")
+    head=$(on_phone "git -C $PHONE_PROJECT rev-parse HEAD") || phone_failed $?
+    dirty=$(on_phone "git -C $PHONE_PROJECT status --porcelain") || phone_failed $?
     if ! git merge-base --is-ancestor "$head" HEAD 2>/dev/null; then
         echo "The phone's project has commits this folder doesn't (${head:0:7}). Push them from the phone, then git pull here."
         return 0
@@ -93,7 +103,7 @@ case "${1:-}" in
         on_phone "blackwall-app install --launch \$HOME/$REMOTE/build/blackwall/app-debug.apk"
         ;;
     status)
-        on_phone 'echo "Connected to $(getprop ro.product.model), Android $(getprop ro.build.version.release)"'
+        on_phone 'echo "Connected to $(getprop ro.product.model), Android $(getprop ro.build.version.release)"' || phone_failed $?
         phone_is_ahead || echo "The phone's project has nothing new."
         ;;
     logs)
