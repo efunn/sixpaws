@@ -11,4 +11,6 @@
     <string name="full_surface_description">Save the whole camera image instead of the screen crop</string>
     <string name="lens_description">%1$s lens</string>
     <string name="curve_reset_label">Reset</string>
+    <string name="delete_point_description">Delete the ringed control point</string>
+    <string name="presets_description">Curve presets</string>
 </resources>

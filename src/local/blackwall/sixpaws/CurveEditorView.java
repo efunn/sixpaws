@@ -14,25 +14,34 @@ import java.util.List;
 /**
  * A small Photoshop-style curve editor: tap to add a control point, drag to
  * move one. Four independent channels (master/R/G/B) are tracked at once so
- * switching tabs doesn't lose work on the others; each channel's 256-entry
- * lookup table is kept up to date as points move and handed to the listener.
+ * switching tabs doesn't lose work on the others.
  * The two end points can be dragged horizontally as well as vertically, which
  * is how you clip blacks/whites: pulling the black point right (or the white
  * point left) flattens everything beyond it to pure black (or white).
  */
 public final class CurveEditorView extends View {
+    public interface OnEditListener {
+        /** The curves changed: at a drag's first movement and again when it
+         * ends, or after a reset or a deleted point. */
+        void onEdited();
+    }
+
     public static final int MASTER = 0;
     public static final int RED = 1;
     public static final int GREEN = 2;
     public static final int BLUE = 3;
 
-    private static final int MAX_POINTS = 6;
     private static final float TOUCH_SLOP_PX = 48f;
 
-    private final List<float[]>[] channelPoints;
-    private final int[][] lut = new int[4][256];
+    /** Replaced whole when a preset is picked; the camera thread reads it. */
+    private volatile Curves curves = new Curves();
+    /** Every point touched since these curves were loaded, latest last. */
+    private final List<float[]> touched = new ArrayList<>();
+    private OnEditListener listener;
     private int channel = MASTER;
     private int draggingIndex = -1;
+    /** Whether the drag in progress has changed anything yet. */
+    private boolean dragChanged = false;
 
     private final Paint gridPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint diagonalPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -40,48 +49,96 @@ public final class CurveEditorView extends View {
     private final Paint pointPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path curvePath = new Path();
     private final float padding;
+    private final float pointRadius;
 
-    @SuppressWarnings("unchecked")
     public CurveEditorView(Context context) {
         super(context);
-        padding = 10 * context.getResources().getDisplayMetrics().density;
+        float density = context.getResources().getDisplayMetrics().density;
+        padding = 10 * density;
 
-        channelPoints = new List[4];
-        for (int c = 0; c < 4; c++) {
-            channelPoints[c] = defaultPoints();
-            rebuildLut(c);
-        }
-
-        gridPaint.setColor(Color.argb(60, 255, 255, 255));
-        gridPaint.setStrokeWidth(1f);
-        diagonalPaint.setColor(Color.argb(90, 255, 255, 255));
-        diagonalPaint.setStrokeWidth(1.5f);
+        // The camera shows through, so everything gets a dark shadow.
+        gridPaint.setColor(Color.argb(130, 255, 255, 255));
+        gridPaint.setStrokeWidth(density);
+        gridPaint.setShadowLayer(2 * density, 0f, 0f, Color.BLACK);
+        diagonalPaint.set(gridPaint);
         curvePaint.setStyle(Paint.Style.STROKE);
-        curvePaint.setStrokeWidth(4f);
-        pointPaint.setStyle(Paint.Style.FILL);
+        curvePaint.setStrokeWidth(1.75f * density);
+        curvePaint.setShadowLayer(2.5f * density, 0f, 0f, Color.BLACK);
         pointPaint.setColor(Color.WHITE);
+        pointPaint.setStrokeWidth(1.5f * density);
+        pointPaint.setShadowLayer(2 * density, 0f, 0f, Color.BLACK);
+        pointRadius = 3.5f * density;
+        // Keeps the drawn result, so the shadows aren't blurred again for
+        // every camera frame behind them.
+        setLayerType(LAYER_TYPE_HARDWARE, null);
     }
 
-    private static List<float[]> defaultPoints() {
-        List<float[]> points = new ArrayList<>();
-        points.add(new float[]{0f, 0f});
-        points.add(new float[]{255f, 255f});
-        return points;
+    public void setListener(OnEditListener listener) {
+        this.listener = listener;
+    }
+
+    public void setCurves(Curves curves) {
+        this.curves = curves;
+        touched.clear();
+        draggingIndex = -1;
+        invalidate();
+    }
+
+    public Curves getCurves() {
+        return curves;
     }
 
     public void setChannel(int channel) {
         this.channel = channel;
+        draggingIndex = -1;
         invalidate();
-    }
-
-    public int[] getLut(int channel) {
-        return lut[channel];
     }
 
     public void resetChannel(int channel) {
-        channelPoints[channel] = defaultPoints();
-        rebuildLut(channel);
+        draggingIndex = -1;
+        curves.reset(channel);
         invalidate();
+        edited();
+    }
+
+    /** The point the delete button removes: the last one touched on this
+     * channel, or if that's an end, which has to stay, the one next to it.
+     * -1 if there are only the two ends. */
+    private int deletableIndex() {
+        List<float[]> points = curves.points[channel];
+        int last = points.size() - 1;
+        if (last < 2) {
+            return -1;
+        }
+        for (int i = touched.size() - 1; i >= 0; i--) {
+            int index = points.indexOf(touched.get(i)); // Arrays compare by identity.
+            if (index >= 0) {
+                return Math.max(1, Math.min(index, last - 1));
+            }
+        }
+        return last - 1;
+    }
+
+    public boolean canDeletePoint() {
+        return deletableIndex() >= 0;
+    }
+
+    public void deletePoint() {
+        int index = deletableIndex();
+        if (index < 0) {
+            return;
+        }
+        draggingIndex = -1;
+        touched.remove(curves.points[channel].remove(index));
+        curves.rebuildLut(channel);
+        invalidate();
+        edited();
+    }
+
+    private void edited() {
+        if (listener != null) {
+            listener.onEdited();
+        }
     }
 
     public static int channelColor(int c) {
@@ -106,10 +163,11 @@ public final class CurveEditorView extends View {
         }
         float dataX = clamp((event.getX() - padding) / plotSize * 255f, 0f, 255f);
         float dataY = clamp(255f - (event.getY() - padding) / plotSize * 255f, 0f, 255f);
-        List<float[]> points = channelPoints[channel];
+        List<float[]> points = curves.points[channel];
 
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
+                dragChanged = false;
                 int nearest = -1;
                 float nearestDist = Float.MAX_VALUE;
                 for (int i = 0; i < points.size(); i++) {
@@ -124,7 +182,7 @@ public final class CurveEditorView extends View {
                 }
                 if (nearest >= 0 && nearestDist <= TOUCH_SLOP_PX) {
                     draggingIndex = nearest;
-                } else if (points.size() < MAX_POINTS) {
+                } else if (points.size() < Curves.MAX_POINTS) {
                     float[] newPoint = {dataX, dataY};
                     int insertAt = points.size();
                     for (int i = 0; i < points.size(); i++) {
@@ -138,6 +196,11 @@ public final class CurveEditorView extends View {
                 } else {
                     draggingIndex = -1;
                 }
+                if (draggingIndex >= 0) {
+                    float[] point = points.get(draggingIndex);
+                    touched.remove(point);
+                    touched.add(point);
+                }
                 applyDrag(dataX, dataY);
                 return true;
             }
@@ -147,6 +210,7 @@ public final class CurveEditorView extends View {
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 draggingIndex = -1;
+                edited();
                 return true;
             default:
                 return true;
@@ -157,8 +221,10 @@ public final class CurveEditorView extends View {
         if (draggingIndex < 0) {
             return;
         }
-        List<float[]> points = channelPoints[channel];
+        List<float[]> points = curves.points[channel];
         float[] point = points.get(draggingIndex);
+        float oldX = point[0];
+        float oldY = point[1];
         if (draggingIndex == 0) {
             // Black point: can slide right to clip shadows, but not past the
             // next point.
@@ -174,74 +240,20 @@ public final class CurveEditorView extends View {
         } else {
             float lo = points.get(draggingIndex - 1)[0] + 1f;
             float hi = points.get(draggingIndex + 1)[0] - 1f;
-            point[0] = clamp(dataX, lo, Math.max(lo, hi));
+            // Squeezed between close neighbors: stay in the middle, in order.
+            point[0] = lo <= hi ? clamp(dataX, lo, hi) : (lo + hi) / 2f;
             point[1] = dataY;
         }
-        rebuildLut(channel);
+        curves.rebuildLut(channel);
         invalidate();
+        if (!dragChanged && (point[0] != oldX || point[1] != oldY)) {
+            dragChanged = true;
+            edited();
+        }
     }
 
     private static float clamp(float v, float lo, float hi) {
         return Math.max(lo, Math.min(v, hi));
-    }
-
-    /** Piecewise cubic Hermite spline using secant-based tangents: with just
-     * the two default endpoints this degenerates to an exact straight line
-     * (unlike a naive Catmull-Rom with duplicated phantom points, which bows
-     * the "straight" line slightly). Inputs outside the first/last point's x
-     * hold flat at that point's y — that's the black/white clipping. */
-    private void rebuildLut(int c) {
-        List<float[]> points = channelPoints[c];
-        int n = points.size();
-        int[] table = lut[c];
-
-        float[] slopes = new float[n - 1];
-        for (int i = 0; i < n - 1; i++) {
-            float dx = points.get(i + 1)[0] - points.get(i)[0];
-            slopes[i] = dx > 0.0001f ? (points.get(i + 1)[1] - points.get(i)[1]) / dx : 0f;
-        }
-        float[] tangents = new float[n];
-        for (int i = 0; i < n; i++) {
-            if (i == 0) {
-                tangents[i] = slopes[0];
-            } else if (i == n - 1) {
-                tangents[i] = slopes[n - 2];
-            } else {
-                tangents[i] = (slopes[i - 1] + slopes[i]) / 2f;
-            }
-        }
-
-        float minX = points.get(0)[0];
-        float maxX = points.get(n - 1)[0];
-        for (int x = 0; x <= 255; x++) {
-            float y;
-            if (x <= minX) {
-                y = points.get(0)[1];
-            } else if (x >= maxX) {
-                y = points.get(n - 1)[1];
-            } else {
-                int seg = 0;
-                while (seg < n - 2 && points.get(seg + 1)[0] < x) {
-                    seg++;
-                }
-                float[] p1 = points.get(seg);
-                float[] p2 = points.get(seg + 1);
-                float dx = p2[0] - p1[0];
-                float t = dx > 0.0001f ? (x - p1[0]) / dx : 0f;
-                y = hermite(p1[1], p2[1], tangents[seg] * dx, tangents[seg + 1] * dx, t);
-            }
-            table[x] = Math.round(clamp(y, 0f, 255f));
-        }
-    }
-
-    private static float hermite(float y1, float y2, float m1, float m2, float t) {
-        float t2 = t * t;
-        float t3 = t2 * t;
-        float h00 = 2 * t3 - 3 * t2 + 1;
-        float h10 = t3 - 2 * t2 + t;
-        float h01 = -2 * t3 + 3 * t2;
-        float h11 = t3 - t2;
-        return h00 * y1 + h10 * m1 + h01 * y2 + h11 * m2;
     }
 
     @Override
@@ -251,7 +263,7 @@ public final class CurveEditorView extends View {
         if (plotSize <= 0) {
             return;
         }
-        for (int i = 1; i < 4; i++) {
+        for (int i = 0; i <= 4; i++) {
             float f = padding + plotSize * i / 4f;
             canvas.drawLine(f, padding, f, padding + plotSize, gridPaint);
             canvas.drawLine(padding, f, padding + plotSize, f, gridPaint);
@@ -259,13 +271,15 @@ public final class CurveEditorView extends View {
         canvas.drawLine(padding, padding + plotSize, padding + plotSize, padding, diagonalPaint);
 
         // Draw every channel so you can see how they relate while editing
-        // one; the inactive ones are faded out rather than hidden.
-        for (int c = 0; c < 4; c++) {
+        // one; the inactive ones are faded out rather than hidden. The active
+        // one goes last, on top of the others.
+        for (int i = 1; i <= Curves.CHANNELS; i++) {
+            int c = (channel + i) % Curves.CHANNELS;
             int color = channelColor(c);
             curvePaint.setColor(color);
-            curvePaint.setAlpha(c == channel ? 255 : 70);
+            curvePaint.setAlpha(c == channel ? 255 : 110);
             curvePath.reset();
-            int[] table = lut[c];
+            float[] table = curves.smooth[c];
             for (int x = 0; x <= 255; x++) {
                 float sx = padding + x / 255f * plotSize;
                 float sy = padding + (255f - table[x]) / 255f * plotSize;
@@ -278,10 +292,19 @@ public final class CurveEditorView extends View {
             canvas.drawPath(curvePath, curvePaint);
         }
 
-        for (float[] p : channelPoints[channel]) {
+        int deletable = deletableIndex();
+        List<float[]> points = curves.points[channel];
+        for (int i = 0; i < points.size(); i++) {
+            float[] p = points.get(i);
             float sx = padding + p[0] / 255f * plotSize;
             float sy = padding + (255f - p[1]) / 255f * plotSize;
-            canvas.drawCircle(sx, sy, 7f, pointPaint);
+            pointPaint.setStyle(Paint.Style.FILL);
+            canvas.drawCircle(sx, sy, pointRadius, pointPaint);
+            if (i == deletable) {
+                // Ringed, to show what the delete button would remove.
+                pointPaint.setStyle(Paint.Style.STROKE);
+                canvas.drawCircle(sx, sy, 2f * pointRadius, pointPaint);
+            }
         }
     }
 }

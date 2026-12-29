@@ -51,7 +51,6 @@ import android.widget.TextView;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -64,6 +63,9 @@ public final class MainActivity extends Activity {
     private static final int LENS_TOP_DP = 4;
     private static final int LENS_LEFT_DP = 4;
     private static final int ZOOM_LABEL_DP = 36;
+    /** Room beside the curve editor for the delete button and the presets. */
+    private static final int CURVE_SIDE_DP = 64;
+    private static final int INTENSITY_TOP_DP = 48;
     /** How much of the focus slider goes to far distances. 1 spreads it evenly
      * in diopters (1 / meters); higher gives finer control near infinity. */
     private static final float FOCUS_CURVE = 2f;
@@ -130,6 +132,12 @@ public final class MainActivity extends Activity {
     private volatile float stillCropAspect = 0f;
     private Uri lastPhotoUri;
     private Uri lastInsertedUri;
+    // Reused for every preview frame: one bitmap on screen, one on its way, one
+    // being filled in.
+    private int[] previewPixels = new int[0];
+    private final Bitmap[] previewBitmaps = new Bitmap[3];
+    private int nextPreviewBitmap = 0;
+    private volatile boolean previewFrameWaiting = false;
     private Size previewSizeCache;
     private Size stillSizeCache;
 
@@ -154,6 +162,11 @@ public final class MainActivity extends Activity {
     private EdgeSliderView intensityEdgeSlider;
     private View curvePanel;
     private CurveEditorView curveEditorView;
+    private CurvePresets curvePresets;
+    private PresetCarouselView presetCarousel;
+    private ImageView deletePointButton;
+    private TextView resetTab;
+    private PowerReadout powerReadout;
     private final List<TextView> curveTabs = new ArrayList<>();
 
     private GestureDetector gestureDetector;
@@ -171,6 +184,7 @@ public final class MainActivity extends Activity {
 
         cameraManager = (CameraManager) getSystemService(CAMERA_SERVICE);
 
+        curvePresets = new CurvePresets(getSharedPreferences("curves", MODE_PRIVATE));
         buildUi();
         wireGestures();
 
@@ -245,6 +259,13 @@ public final class MainActivity extends Activity {
         statusLp.topMargin = (int) (24 * density);
         root.addView(statusText, statusLp);
 
+        powerReadout = new PowerReadout(this);
+        FrameLayout.LayoutParams powerLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        powerLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        powerLp.topMargin = (int) (8 * density);
+        root.addView(powerReadout, powerLp);
+
         lensColumn = new LinearLayout(this);
         lensColumn.setOrientation(LinearLayout.VERTICAL);
         FrameLayout.LayoutParams lensLp = new FrameLayout.LayoutParams(
@@ -264,6 +285,7 @@ public final class MainActivity extends Activity {
         int zoomPad = (int) (10 * density);
         zoomLabel.setPadding(zoomPad, 0, zoomPad, 0);
         zoomLabel.setMinWidth((int) (44 * density));
+        zoomLabel.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         zoomLabel.setVisibility(View.GONE);
         zoomLabel.setOnClickListener(v -> resetDigitalZoom());
         FrameLayout.LayoutParams zoomLp = new FrameLayout.LayoutParams(
@@ -305,7 +327,9 @@ public final class MainActivity extends Activity {
         intensityEdgeSlider.setVisibility(View.GONE);
         intensityEdgeSlider.setListener(value -> filterIntensity[currentFilter] = value);
         FrameLayout.LayoutParams intensityEdgeLp = new FrameLayout.LayoutParams(edgeSliderWidth, edgeSliderHeight);
-        intensityEdgeLp.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
+        // High enough to stay clear of the curve presets below it.
+        intensityEdgeLp.gravity = Gravity.RIGHT | Gravity.TOP;
+        intensityEdgeLp.topMargin = (int) (INTENSITY_TOP_DP * density);
         root.addView(intensityEdgeSlider, intensityEdgeLp);
 
         FrameLayout controlsRow = new FrameLayout(this);
@@ -343,6 +367,10 @@ public final class MainActivity extends Activity {
         FrameLayout.LayoutParams shutterLp = (FrameLayout.LayoutParams) shutterButton.getLayoutParams();
         shutterLp.gravity = Gravity.CENTER;
         shutterButton.setOnClickListener(v -> capturePhoto());
+        shutterButton.setOnLongClickListener(v -> {
+            powerReadout.toggle();
+            return true;
+        });
         controlsRow.addView(shutterButton);
 
         // Halfway between the thumbnail and the shutter.
@@ -430,6 +458,9 @@ public final class MainActivity extends Activity {
         panel.setPadding(panelPad, panelPad, panelPad, panelPad);
         panel.setVisibility(View.GONE);
         curvePanel = panel;
+        // The preview behind this changes 30 times a second. Keeping the drawn
+        // panel saves redrawing it, shadows and all, each time.
+        panel.setLayerType(View.LAYER_TYPE_HARDWARE, null);
 
         LinearLayout tabsRow = new LinearLayout(this);
         tabsRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -461,12 +492,12 @@ public final class MainActivity extends Activity {
             tab.setOnClickListener(v -> {
                 curveActiveChannel = channel;
                 curveEditorView.setChannel(channel);
-                updateCurveTabHighlight();
+                updateCurveButtons();
             });
             tabsRow.addView(tab);
             curveTabs.add(tab);
         }
-        TextView resetTab = new TextView(this);
+        resetTab = new TextView(this);
         resetTab.setText(getString(R.string.curve_reset_label));
         resetTab.setTextColor(Color.WHITE);
         resetTab.setShadowLayer(4f, 0f, 1f, Color.BLACK);
@@ -480,7 +511,17 @@ public final class MainActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         resetLp.setMargins((int) (4 * density), 0, (int) (4 * density), (int) (8 * density));
         resetTab.setLayoutParams(resetLp);
-        resetTab.setOnClickListener(v -> curveEditorView.resetChannel(curveActiveChannel));
+        resetTab.setOnClickListener(v -> {
+            if (curveEditorView.getCurves().isStraight(curveActiveChannel)) {
+                // Nothing left to reset here, so go back to the default curves.
+                curvePresets.pick(Curves.STRAIGHT);
+                curveEditorView.setCurves(new Curves());
+                updateCurveControls();
+            } else {
+                curvePresets.finishDraft();
+                curveEditorView.resetChannel(curveActiveChannel);
+            }
+        });
         tabsRow.addView(resetTab);
 
         android.widget.HorizontalScrollView tabsScroll = new android.widget.HorizontalScrollView(this);
@@ -497,39 +538,128 @@ public final class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         curveEditorView = new CurveEditorView(this);
-        // Size the editor from the *actual* available screen height instead
+        // Size the editor from the *actual* available screen size instead
         // of a fixed 260dp: on a short screen (or with large system font
         // scaling pushing up the rest of the chrome), a fixed size can push
         // the tabs row above the panel up past the top of the visible area,
-        // which looks exactly like the tabs being "cut off" at the top.
+        // which looks exactly like the tabs being "cut off" at the top. The
+        // width leaves room for the columns on both sides.
         float screenHeightDp = getResources().getDisplayMetrics().heightPixels / density;
+        float screenWidthDp = getResources().getDisplayMetrics().widthPixels / density;
         float reservedDp = 50 /* tabs row */ + 24 /* panel padding */ + 140 /* shutter row + status/nav bars */;
-        int editorSize = (int) (Math.max(180f, Math.min(260f, screenHeightDp - reservedDp)) * density);
-        LinearLayout.LayoutParams editorLp = new LinearLayout.LayoutParams(editorSize, editorSize);
-        curveEditorView.setLayoutParams(editorLp);
-        curveEditorView.setBackgroundColor(Color.rgb(16, 20, 25));
-        panel.addView(curveEditorView);
+        float roomDp = Math.min(screenHeightDp - reservedDp, screenWidthDp - 24 - 2 * CURVE_SIDE_DP);
+        int editorSize = (int) (Math.max(180f, Math.min(260f, roomDp)) * density);
+        curveEditorView.setListener(() -> {
+            int before = curvePresets.list().size();
+            curvePresets.edited(curveEditorView.getCurves().encode());
+            updateCurveControls();
+            if (curvePresets.list().size() > before) {
+                presetCarousel.slideInNewest();
+            }
+        });
+
+        int buttonSize = (int) (48 * density);
+        deletePointButton = createCurveButton(R.drawable.ic_delete_point, R.string.delete_point_description);
+        deletePointButton.setOnClickListener(v -> curveEditorView.deletePoint());
+        FrameLayout leftColumn = new FrameLayout(this);
+        leftColumn.addView(deletePointButton, new FrameLayout.LayoutParams(
+                buttonSize, buttonSize, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+
+        presetCarousel = new PresetCarouselView(this);
+        presetCarousel.setContentDescription(getString(R.string.presets_description));
+        presetCarousel.setListener(new PresetCarouselView.Listener() {
+            @Override
+            public void onPicked(String preset) {
+                curvePresets.pick(preset);
+                curveEditorView.setCurves(Curves.decode(preset));
+                // Not the carousel, which may still be scrolling.
+                updateCurveButtons();
+            }
+
+            @Override
+            public boolean canDelete(String preset) {
+                return curvePresets.canDelete(preset);
+            }
+
+            @Override
+            public void onAddTapped() {
+                curvePresets.startNew();
+                updateCurveControls();
+                presetCarousel.slideInNewest();
+            }
+
+            @Override
+            public void onSwipedAway(String preset) {
+                boolean inUse = preset.equals(curvePresets.current());
+                curvePresets.delete(preset);
+                if (inUse) {
+                    curveEditorView.setCurves(Curves.decode(curvePresets.current()));
+                }
+                updateCurveControls();
+            }
+        });
+
+        LinearLayout editorRow = new LinearLayout(this);
+        editorRow.setOrientation(LinearLayout.HORIZONTAL);
+        // A preset being swiped away slides out of its column, behind the curves.
+        editorRow.setClipChildren(false);
+        curveEditorView.setTranslationZ(1f);
+        editorRow.addView(leftColumn, new LinearLayout.LayoutParams(0, editorSize, 1f));
+        editorRow.addView(curveEditorView, new LinearLayout.LayoutParams(editorSize, editorSize));
+        editorRow.addView(presetCarousel, new LinearLayout.LayoutParams(0, editorSize, 1f));
+        panel.addView(editorRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        curveEditorView.setCurves(Curves.decode(curvePresets.current()));
+        updateCurveControls();
 
         parent.addView(panel, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         updateCurveTabHighlight();
     }
 
+    private ImageView createCurveButton(int icon, int description) {
+        ImageView button = new ImageView(this);
+        button.setImageResource(icon);
+        button.setScaleType(ImageView.ScaleType.CENTER);
+        button.setContentDescription(getString(description));
+        return button;
+    }
+
+    private void updateCurveControls() {
+        updateCurveButtons();
+        presetCarousel.setPresets(curvePresets.list(), curvePresets.current());
+    }
+
+    private void updateCurveButtons() {
+        boolean usable = curveEditorView.canDeletePoint();
+        deletePointButton.setEnabled(usable);
+        deletePointButton.setImageAlpha(usable ? 255 : 90);
+        presetCarousel.setShowAdd(curvePresets.canStartNew());
+        updateCurveTabHighlight();
+    }
+
     private void updateCurveTabHighlight() {
         int[] channels = {CurveEditorView.MASTER, CurveEditorView.RED, CurveEditorView.GREEN, CurveEditorView.BLUE};
-        float density = getResources().getDisplayMetrics().density;
         for (int i = 0; i < curveTabs.size(); i++) {
-            TextView tab = curveTabs.get(i);
-            GradientDrawable bg = (GradientDrawable) tab.getBackground();
-            if (channels[i] == curveActiveChannel) {
-                bg.setColor(CurveEditorView.channelColor(channels[i]));
-                bg.setStroke(0, Color.TRANSPARENT);
-                tab.setTextColor(Color.rgb(8, 10, 13));
-            } else {
-                bg.setColor(Color.TRANSPARENT);
-                bg.setStroke((int) (1.5f * density), Color.argb(160, 255, 255, 255));
-                tab.setTextColor(Color.WHITE);
-            }
+            highlightPill(curveTabs.get(i), channels[i] == curveActiveChannel);
+        }
+        // In the channel's color while there's something on it to reset. Plain
+        // once it's straight, when Reset goes back to the default curves.
+        highlightPill(resetTab, !curveEditorView.getCurves().isStraight(curveActiveChannel));
+    }
+
+    private void highlightPill(TextView pill, boolean highlighted) {
+        float density = getResources().getDisplayMetrics().density;
+        GradientDrawable bg = (GradientDrawable) pill.getBackground();
+        if (highlighted) {
+            bg.setColor(CurveEditorView.channelColor(curveActiveChannel));
+            bg.setStroke(0, Color.TRANSPARENT);
+            pill.setTextColor(Color.rgb(8, 10, 13));
+        } else {
+            bg.setColor(Color.TRANSPARENT);
+            bg.setStroke((int) (1.5f * density), Color.argb(160, 255, 255, 255));
+            pill.setTextColor(Color.WHITE);
         }
     }
 
@@ -614,6 +744,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        powerReadout.resume();
         startBackgroundThread();
         if (hasCameraPermission()) {
             tryOpenCamera();
@@ -625,6 +756,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        powerReadout.pause();
         closeCamera();
         stopBackgroundThread();
         // A photo that hadn't arrived yet never will, so let the shutter work again.
@@ -1209,13 +1341,27 @@ public final class MainActivity extends Activity {
             return;
         }
         try {
-            int[] filtered = runFilter(image);
-            Bitmap bitmap = Bitmap.createBitmap(filtered, image.getWidth(), image.getHeight(), Bitmap.Config.ARGB_8888);
-            Bitmap rotated = rotateBitmap(bitmap, rotationDegrees);
-            runOnUiThread(() -> {
-                if (previewView != null) {
-                    previewView.setFrame(rotated);
+            if (previewFrameWaiting) {
+                return; // The screen is behind, so this one would never be seen.
+            }
+            long start = System.nanoTime();
+            int width = image.getWidth();
+            int height = image.getHeight();
+            if (previewPixels.length != width * height) {
+                previewPixels = new int[width * height];
+                for (int i = 0; i < previewBitmaps.length; i++) {
+                    previewBitmaps[i] = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                 }
+            }
+            runFilter(image, previewPixels);
+            nextPreviewBitmap = (nextPreviewBitmap + 1) % previewBitmaps.length;
+            Bitmap bitmap = previewBitmaps[nextPreviewBitmap];
+            bitmap.setPixels(previewPixels, 0, width, 0, 0, width, height);
+            powerReadout.countFrame(System.nanoTime() - start);
+            previewFrameWaiting = true;
+            runOnUiThread(() -> {
+                previewView.setFrame(bitmap, rotationDegrees);
+                previewFrameWaiting = false;
             });
         } finally {
             image.close();
@@ -1230,7 +1376,8 @@ public final class MainActivity extends Activity {
         }
         Bitmap finalBitmap;
         try {
-            int[] filtered = runFilter(image);
+            int[] filtered = new int[image.getWidth() * image.getHeight()];
+            runFilter(image, filtered);
             Bitmap bitmap = Bitmap.createBitmap(filtered, image.getWidth(), image.getHeight(), Bitmap.Config.ARGB_8888);
             finalBitmap = cropToAspect(rotateBitmap(bitmap, rotationDegrees), stillCropAspect);
         } finally {
@@ -1239,29 +1386,18 @@ public final class MainActivity extends Activity {
         savePhoto(finalBitmap);
     }
 
-    private int[] runFilter(Image image) {
+    /** Fills pixels with the camera image, filtered. */
+    private void runFilter(Image image, int[] pixels) {
         int filterId = currentFilter;
-        int[] pixels = yuvToArgb(image);
-        int[] identityLut = IDENTITY_LUT;
-        int[] masterLut = identityLut, rLut = identityLut, gLut = identityLut, bLut = identityLut;
-        if (curveEditorView != null) {
-            masterLut = curveEditorView.getLut(CurveEditorView.MASTER);
-            rLut = curveEditorView.getLut(CurveEditorView.RED);
-            gLut = curveEditorView.getLut(CurveEditorView.GREEN);
-            bLut = curveEditorView.getLut(CurveEditorView.BLUE);
-        }
-        return Filters.apply(filterId, pixels, image.getWidth(), image.getHeight(),
-                filterIntensity[filterId], EDGE_FREQUENCY, masterLut, rLut, gLut, bLut);
-    }
-
-    private static final int[] IDENTITY_LUT = buildIdentityLut();
-
-    private static int[] buildIdentityLut() {
-        int[] lut = new int[256];
-        for (int i = 0; i < 256; i++) {
-            lut[i] = i;
-        }
-        return lut;
+        Image.Plane[] planes = image.getPlanes();
+        Filters.yuvToArgb(planes[0].getBuffer(), planes[0].getRowStride(), planes[0].getPixelStride(),
+                planes[1].getBuffer(), planes[2].getBuffer(),
+                planes[1].getRowStride(), planes[1].getPixelStride(),
+                image.getWidth(), image.getHeight(), pixels);
+        int[][] luts = curveEditorView.getCurves().lut;
+        Filters.apply(filterId, pixels, image.getWidth(), image.getHeight(),
+                filterIntensity[filterId], EDGE_FREQUENCY, luts[CurveEditorView.MASTER],
+                luts[CurveEditorView.RED], luts[CurveEditorView.GREEN], luts[CurveEditorView.BLUE]);
     }
 
     private static Bitmap rotateBitmap(Bitmap src, int degrees) {
@@ -1282,41 +1418,6 @@ public final class MainActivity extends Activity {
         int width = Math.max(1, Math.min(src.getWidth(), Math.round(src.getHeight() * aspect)));
         int height = Math.max(1, Math.min(src.getHeight(), Math.round(src.getWidth() / aspect)));
         return Bitmap.createBitmap(src, (src.getWidth() - width) / 2, (src.getHeight() - height) / 2, width, height);
-    }
-
-    private static int[] yuvToArgb(Image image) {
-        int width = image.getWidth();
-        int height = image.getHeight();
-        Image.Plane[] planes = image.getPlanes();
-        ByteBuffer yBuffer = planes[0].getBuffer();
-        ByteBuffer uBuffer = planes[1].getBuffer();
-        ByteBuffer vBuffer = planes[2].getBuffer();
-        int yRowStride = planes[0].getRowStride();
-        int yPixelStride = planes[0].getPixelStride();
-        int uvRowStride = planes[1].getRowStride();
-        int uvPixelStride = planes[1].getPixelStride();
-
-        int[] out = new int[width * height];
-        for (int row = 0; row < height; row++) {
-            int yRowStart = row * yRowStride;
-            int uvRowStart = (row / 2) * uvRowStride;
-            for (int col = 0; col < width; col++) {
-                int yIndex = yRowStart + col * yPixelStride;
-                int uvIndex = uvRowStart + (col / 2) * uvPixelStride;
-                int yVal = yBuffer.get(yIndex) & 0xFF;
-                int uVal = (uBuffer.get(uvIndex) & 0xFF) - 128;
-                int vVal = (vBuffer.get(uvIndex) & 0xFF) - 128;
-                int r = clamp255((int) (yVal + 1.370705f * vVal));
-                int g = clamp255((int) (yVal - 0.337633f * uVal - 0.698001f * vVal));
-                int b = clamp255((int) (yVal + 1.732446f * uVal));
-                out[row * width + col] = 0xFF000000 | (r << 16) | (g << 8) | b;
-            }
-        }
-        return out;
-    }
-
-    private static int clamp255(int v) {
-        return v < 0 ? 0 : (v > 255 ? 255 : v);
     }
 
     // ------------------------------------------------------------ Capture --

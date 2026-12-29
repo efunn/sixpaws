@@ -26,6 +26,8 @@ public final class LensIconView extends View {
         paint.setStrokeWidth(1.75f * density);
         paint.setStrokeJoin(Paint.Join.ROUND);
         paint.setShadowLayer(2 * density, 0f, 0f, Color.BLACK);
+        // Keeps the drawn icon, so it isn't redrawn for every camera frame.
+        setLayerType(LAYER_TYPE_HARDWARE, null);
     }
 
     @Override

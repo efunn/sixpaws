@@ -10,6 +10,7 @@ import android.view.View;
  * the whole frame with bars around it. */
 public final class PreviewView extends View {
     private Bitmap frame;
+    private int rotation;
     private boolean showWholeFrame = false;
     private final Matrix drawMatrix = new Matrix();
 
@@ -18,8 +19,11 @@ public final class PreviewView extends View {
         setFocusable(false);
     }
 
-    public void setFrame(Bitmap bitmap) {
+    /** The frame is turned clockwise by this many degrees as it's drawn, which
+     * the graphics chip does, instead of making a turned copy. */
+    public void setFrame(Bitmap bitmap, int rotation) {
         this.frame = bitmap;
+        this.rotation = rotation;
         updateMatrix();
         invalidate();
     }
@@ -35,13 +39,14 @@ public final class PreviewView extends View {
         if (frame == null || getWidth() == 0 || getHeight() == 0) {
             return;
         }
-        float scaleX = getWidth() / (float) frame.getWidth();
-        float scaleY = getHeight() / (float) frame.getHeight();
+        boolean sideways = rotation % 180 != 0;
+        float scaleX = getWidth() / (float) (sideways ? frame.getHeight() : frame.getWidth());
+        float scaleY = getHeight() / (float) (sideways ? frame.getWidth() : frame.getHeight());
         float scale = showWholeFrame ? Math.min(scaleX, scaleY) : Math.max(scaleX, scaleY);
-        float dx = (getWidth() - frame.getWidth() * scale) / 2f;
-        float dy = (getHeight() - frame.getHeight() * scale) / 2f;
-        drawMatrix.setScale(scale, scale);
-        drawMatrix.postTranslate(dx, dy);
+        drawMatrix.setTranslate(-frame.getWidth() / 2f, -frame.getHeight() / 2f);
+        drawMatrix.postRotate(rotation);
+        drawMatrix.postScale(scale, scale);
+        drawMatrix.postTranslate(getWidth() / 2f, getHeight() / 2f);
     }
 
     @Override
