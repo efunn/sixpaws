@@ -1,28 +1,21 @@
-<!-- A dog's paw print with two extra toes. -->
+<!-- A paw print with six toes and a peanut-shaped pad, a little lopsided. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M54,52 C60,52 63,57 66,62 C69,66.5 70,70 68,73.5 C66,77 61.5,77 58,75.5 C55.5,74.5 52.5,74.5 50,75.5 C46.5,77 42,77 40,73.5 C38,70 39,66.5 42,62 C45,57 48,52 54,52 Z" />
-    <group android:rotation="-71" android:pivotX="54" android:pivotY="64">
-        <path android:fillColor="#FFFFFFFF" android:pathData="M49.7,39 A4.3,6.4 0 1,1 58.3,39 A4.3,6.4 0 1,1 49.7,39 Z" />
-    </group>
-    <group android:rotation="-41" android:pivotX="54" android:pivotY="64">
-        <path android:fillColor="#FFFFFFFF" android:pathData="M49.2,38 A4.8,7.2 0 1,1 58.8,38 A4.8,7.2 0 1,1 49.2,38 Z" />
-    </group>
-    <group android:rotation="-13" android:pivotX="54" android:pivotY="64">
-        <path android:fillColor="#FFFFFFFF" android:pathData="M49,37 A5,7.6 0 1,1 59,37 A5,7.6 0 1,1 49,37 Z" />
-    </group>
-    <group android:rotation="13" android:pivotX="54" android:pivotY="64">
-        <path android:fillColor="#FFFFFFFF" android:pathData="M49,37 A5,7.6 0 1,1 59,37 A5,7.6 0 1,1 49,37 Z" />
-    </group>
-    <group android:rotation="41" android:pivotX="54" android:pivotY="64">
-        <path android:fillColor="#FFFFFFFF" android:pathData="M49.2,38 A4.8,7.2 0 1,1 58.8,38 A4.8,7.2 0 1,1 49.2,38 Z" />
-    </group>
-    <group android:rotation="71" android:pivotX="54" android:pivotY="64">
-        <path android:fillColor="#FFFFFFFF" android:pathData="M49.7,39 A4.3,6.4 0 1,1 58.3,39 A4.3,6.4 0 1,1 49.7,39 Z" />
-    </group>
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M45.7,61.0 C50.0,60.8 51.7,63.7 55.3,63.5 C58.5,63.3 60.3,61.0 63.9,61.4 C68.4,61.8 71.1,65.2 70.5,69.1 C70.0,73.0 66.4,75.4 62.4,74.8 C59.2,74.4 57.9,73.0 55.0,73.2 C52.0,73.5 50.5,76.3 46.0,76.5 C40.8,76.7 37.4,73.2 37.6,68.5 C37.8,64.0 41.0,61.2 45.7,61.0 Z" />
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M23.4,52.9 C24.3,51.4 27.9,51.5 31.9,53.3 C35.0,54.7 36.7,57.5 35.8,59.6 C34.8,61.8 31.2,62.3 27.8,60.8 C24.2,59.2 21.9,55.5 23.4,52.9 Z" />
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M32.2,37.3 C33.8,36.3 37.4,38.3 40.4,42.2 C42.8,45.2 43.1,49.1 41.0,50.7 C38.8,52.4 34.9,51.0 32.2,47.6 C29.4,44.0 29.2,39.1 32.2,37.3 Z" />
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M45.1,28.9 C48.3,28.7 51.7,32.0 52.7,37.3 C53.5,41.4 52.1,45.1 49.5,45.6 C46.5,46.2 43.3,42.9 42.4,38.4 C41.5,33.6 42.6,29.1 45.1,28.9 Z" />
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M63.5,30.0 C65.8,31.0 66.8,35.2 65.5,40.2 C64.4,44.1 61.1,46.6 58.0,45.7 C55.6,45.1 54.7,41.1 55.8,36.7 C57.0,32.2 60.6,28.9 63.5,30.0 Z" />
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M76.3,39.4 C78.5,42.0 78.1,46.3 74.9,49.7 C72.4,52.4 68.8,53.2 66.8,51.3 C64.8,49.5 65.5,45.6 68.3,42.6 C71.3,39.4 75.0,37.9 76.3,39.4 Z" />
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M84.7,55.9 C85.1,57.9 82.7,60.4 78.9,61.6 C75.9,62.6 72.8,61.4 72.1,59.0 C71.4,57.1 73.7,54.7 77.0,53.6 C80.5,52.5 84.2,53.4 84.7,55.9 Z" />
 </vector>

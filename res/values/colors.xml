@@ -6,6 +6,6 @@
     <color name="app_muted">#9BA9B7</color>
     <color name="app_accent">#28B39A</color>
     <color name="app_warm">#F08A4B</color>
-    <color name="icon_background">#000000</color>
+    <color name="icon_background">#4A3A68</color>
     <color name="icon_foreground">#E8291C</color>
 </resources>
