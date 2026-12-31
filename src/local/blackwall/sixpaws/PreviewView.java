@@ -40,6 +40,11 @@ public final class PreviewView extends View {
         return frameScale;
     }
 
+    /** From camera frame pixels to screen pixels. Not to be changed. */
+    Matrix frameMatrix() {
+        return drawMatrix;
+    }
+
     private void updateMatrix() {
         drawMatrix.reset();
         frameScale = 0f;

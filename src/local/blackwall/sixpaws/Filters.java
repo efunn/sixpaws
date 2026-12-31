@@ -9,11 +9,14 @@ import java.nio.ByteBuffer;
 public final class Filters {
     public static final int NORMAL = 0;
     public static final int EDGES = 1;
+    /** Leaves the pixels as in Normal. The double image goes on top on screen. */
+    public static final int RANGEFINDER = 2;
 
-    public static final String[] NAMES = {"Normal", "Edges"};
+    public static final String[] NAMES = {"Normal", "Edges", "Rangefinder"};
 
     // Reused between frames. Only the camera thread runs filters.
     private static int[] luminance = new int[0];
+    private static int[] unzoomed = new int[0];
     private static byte[] yBytes = new byte[0];
     private static byte[] uBytes = new byte[0];
     private static byte[] vBytes = new byte[0];
@@ -32,18 +35,19 @@ public final class Filters {
     private Filters() {
     }
 
-    /** Converts a YUV_420_888 camera frame to ARGB pixels, into out. */
+    /** Converts a YUV_420_888 camera frame to ARGB pixels, into out: the part of
+     * the given size that starts at left, top. Those must be even. */
     public static void yuvToArgb(ByteBuffer y, int yRowStride, int yPixelStride,
                                  ByteBuffer u, ByteBuffer v, int uvRowStride, int uvPixelStride,
-                                 int width, int height, int[] out) {
+                                 int left, int top, int width, int height, int[] out) {
         // Copying each plane out in one go is much quicker than reading the
         // buffers a byte at a time.
         byte[] ys = yBytes = copy(y, yBytes);
         byte[] us = uBytes = copy(u, uBytes);
         byte[] vs = vBytes = copy(v, vBytes);
         for (int row = 0; row < height; row++) {
-            int yAt = row * yRowStride;
-            int uvAt = (row / 2) * uvRowStride;
+            int yAt = (top + row) * yRowStride + left * yPixelStride;
+            int uvAt = ((top + row) / 2) * uvRowStride + left / 2 * uvPixelStride;
             int at = row * width;
             int end = at + width;
             while (at < end) {
@@ -63,6 +67,43 @@ public final class Filters {
                 }
             }
         }
+    }
+
+    /** Digital zoom: enlarges the middle to fill the picture, in place. */
+    static void enlarge(int[] pixels, int width, int height, float zoom) {
+        if (unzoomed.length < pixels.length) {
+            unzoomed = new int[pixels.length];
+        }
+        int[] from = unzoomed;
+        System.arraycopy(pixels, 0, from, 0, pixels.length);
+        // Positions are in 1/256 of a pixel, measured between pixel centers.
+        int[] columns = new int[width];
+        for (int x = 0; x < width; x++) {
+            columns[x] = source(x, width, zoom);
+        }
+        for (int y = 0; y < height; y++) {
+            int fromY = source(y, height, zoom);
+            int row = (fromY >> 8) * width;
+            int down = fromY & 0xFF;
+            for (int x = 0; x < width; x++) {
+                int at = row + (columns[x] >> 8);
+                int right = columns[x] & 0xFF;
+                int a = (256 - right) * (256 - down), b = right * (256 - down);
+                int c = (256 - right) * down, d = right * down;
+                int p1 = from[at], p2 = from[at + 1], p3 = from[at + width], p4 = from[at + width + 1];
+                int r = ((p1 >>> 16) & 0xFF) * a + ((p2 >>> 16) & 0xFF) * b
+                        + ((p3 >>> 16) & 0xFF) * c + ((p4 >>> 16) & 0xFF) * d;
+                int g = ((p1 >>> 8) & 0xFF) * a + ((p2 >>> 8) & 0xFF) * b
+                        + ((p3 >>> 8) & 0xFF) * c + ((p4 >>> 8) & 0xFF) * d;
+                int bl = (p1 & 0xFF) * a + (p2 & 0xFF) * b + (p3 & 0xFF) * c + (p4 & 0xFF) * d;
+                pixels[y * width + x] = 0xFF000000 | (r >> 16) << 16 | (g >> 16) << 8 | bl >> 16;
+            }
+        }
+    }
+
+    private static int source(int at, int size, float zoom) {
+        float position = (at + 0.5f - size / 2f) / zoom + size / 2f - 0.5f;
+        return Math.max(0, Math.min((size - 1) * 256 - 1, Math.round(position * 256)));
     }
 
     private static byte[] copy(ByteBuffer from, byte[] reuse) {

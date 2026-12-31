@@ -16,4 +16,10 @@
     <string name="banana_description">Banana for scale</string>
     <string name="stop_recording_description">Stop recording</string>
     <string name="recording_failed">Couldn\'t record the video.</string>
+    <string name="rangefinder_no_photos">No photos in rangefinder yet. Swipe to another view.</string>
+    <string name="rangefinder_failed">This phone couldn\'t run both lenses at once.</string>
+    <string name="rangefinder_no_positions">This phone doesn\'t say where its lenses are, so the patch can\'t follow the focus.</string>
+    <string name="rangefinder_aligned">Lined up.</string>
+    <string name="rangefinder_reset">Back to the built-in alignment.</string>
+    <string name="rangefinder_no_match">Couldn\'t match the two pictures. Focus on something with more detail.</string>
 </resources>

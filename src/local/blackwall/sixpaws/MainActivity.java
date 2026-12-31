@@ -25,6 +25,7 @@ import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
+import android.hardware.camera2.params.OisSample;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
@@ -81,6 +82,12 @@ public final class MainActivity extends Activity {
     /** How much of the focus slider goes to far distances. 1 spreads it evenly
      * in diopters (1 / meters); higher gives finer control near infinity. */
     private static final float FOCUS_CURVE = 2f;
+    /** Frames of the two rangefinder lenses taken this close together belong
+     * together. Less than the time between frames at 30 a second. */
+    private static final long SAME_MOMENT_NANOS = 25_000_000;
+    private static final int RANGEFINDER_GIVE_UP_MS = 5000;
+    private static final int PATCH_LONG_EDGE = 2048;
+    private static final int BRIEFLY_MS = 3000;
 
     /** One of the phone's back lenses. */
     private static final class Lens {
@@ -127,6 +134,7 @@ public final class MainActivity extends Activity {
     private CaptureRequest.Builder previewBuilder;
     private ImageReader previewReader;
     private ImageReader stillReader;
+    private volatile ImageReader wideReader;
 
     private Rect sensorArraySize;
     private int sensorOrientation;
@@ -134,7 +142,7 @@ public final class MainActivity extends Activity {
     private float maxZoom = 1f;
     /** Digital-only zoom multiplier driven by pinch, on top of the chosen lens.
      * Only the lens button changes the lens. */
-    private float currentZoom = 1f;
+    private volatile float currentZoom = 1f;
     private boolean torchOn = false;
     private boolean torchStrengthSupported = false;
     private int torchLevel = 1;
@@ -161,7 +169,7 @@ public final class MainActivity extends Activity {
     private Size previewSizeCache;
     private Size stillSizeCache;
 
-    private final float[] filterIntensity = {0f, 0.5f};
+    private final float[] filterIntensity = {0f, 0.5f, 0f};
     // The edge-frequency slider didn't produce a visible difference, so it's
     // pinned at its minimum rather than exposed as a dead control.
     private static final float EDGE_FREQUENCY = 0f;
@@ -201,6 +209,26 @@ public final class MainActivity extends Activity {
     private PowerReadout powerReadout;
     private LaserGrid laserGrid;
     private volatile boolean laserGridOn = false;
+
+    private Rangefinder rangefinder;
+    /** The lens behind the rangefinder's patch, the next wider one than the main
+     * picture's, or null when that's off. */
+    private volatile Lens rangefinderWide;
+    /** One for each lens that's been behind the patch, kept until the camera is
+     * closed: the camera thread may still be reading from the one before. */
+    private final java.util.Map<Lens, ImageReader> patchReaders = new java.util.HashMap<>();
+    private volatile boolean alignRequested = false;
+    private long measuredNanos;
+    private volatile String rangefinderOffset = "";
+    private volatile String rangefinderLive = "";
+    // What the lenses say they're doing.
+    private volatile float mainFocusActual, wideFocusActual, mainZoomActual = 1f, wideZoomActual = 1f;
+    private volatile boolean rangefinderWorks = false;
+    // Waiting for the other lens's frame. Only the camera thread uses these.
+    private Image waitingMain, waitingWide;
+    private int[] widePixels = new int[0];
+    private final Bitmap[] wideBitmaps = new Bitmap[3];
+    private final Runnable hideStatus = () -> setStatus(null);
     private final List<TextView> curveTabs = new ArrayList<>();
 
     private GestureDetector gestureDetector;
@@ -216,12 +244,17 @@ public final class MainActivity extends Activity {
         getWindow().setStatusBarColor(Color.argb(0, 0, 0, 0));
         getWindow().setNavigationBarColor(Color.rgb(12, 16, 21));
 
+        CrashNote.watch(this);
         cameraManager = (CameraManager) getSystemService(CAMERA_SERVICE);
 
         curvePresets = new CurvePresets(getSharedPreferences("curves", MODE_PRIVATE));
         banana = new Banana(this);
         buildUi();
         wireGestures();
+        String crash = CrashNote.take(this);
+        if (crash != null) {
+            setStatus("Last time it crashed. Tap to hide.\n" + crash);
+        }
 
         if (!hasCameraPermission()) {
             requestNeededPermissions();
@@ -284,6 +317,11 @@ public final class MainActivity extends Activity {
         root.addView(laserGrid, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
+        rangefinder = new Rangefinder(this, previewView);
+        rangefinder.setVisibility(View.GONE);
+        root.addView(rangefinder, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
         statusText = new TextView(this);
         statusText.setTextColor(Color.WHITE);
         statusText.setTextSize(15);
@@ -292,6 +330,7 @@ public final class MainActivity extends Activity {
         int statusPadH = (int) (16 * density), statusPadV = (int) (10 * density);
         statusText.setPadding(statusPadH, statusPadV, statusPadH, statusPadV);
         statusText.setVisibility(View.GONE);
+        statusText.setOnClickListener(v -> setStatus(null));
         FrameLayout.LayoutParams statusLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         statusLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
@@ -801,6 +840,17 @@ public final class MainActivity extends Activity {
     private void wireGestures() {
         gestureDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
+            public boolean onSingleTapUp(MotionEvent e) {
+                alignRangefinder();
+                return true;
+            }
+
+            @Override
+            public void onLongPress(MotionEvent e) {
+                resetAlignment();
+            }
+
+            @Override
             public boolean onFling(MotionEvent e1, MotionEvent e2, float velocityX, float velocityY) {
                 if (Math.abs(velocityY) > Math.abs(velocityX)
                         && Math.abs(velocityY) > 700) {
@@ -813,8 +863,12 @@ public final class MainActivity extends Activity {
                 }
                 if (Math.abs(velocityX) > Math.abs(velocityY) * 1.5f && Math.abs(velocityX) > 600) {
                     int direction = velocityX < 0 ? 1 : -1;
-                    selectFilter(((currentFilter + direction) % Filters.NAMES.length
-                            + Filters.NAMES.length) % Filters.NAMES.length);
+                    int count = Filters.NAMES.length;
+                    int next = (currentFilter + direction + count) % count;
+                    if (next == Filters.RANGEFINDER && !canRangefind()) {
+                        next = (next + direction + count) % count;
+                    }
+                    selectFilter(next);
                     return true;
                 }
                 return false;
@@ -837,6 +891,10 @@ public final class MainActivity extends Activity {
     }
 
     private void selectFilter(int index) {
+        boolean wantsRangefinder = index == Filters.RANGEFINDER;
+        if (wantsRangefinder != (rangefinderWide != null) && !switchRangefinder(wantsRangefinder)) {
+            return;
+        }
         currentFilter = index;
 
         // Only Edges has a strength; the curves are their own control.
@@ -847,7 +905,13 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void showBriefly(int message) {
+        setStatus(getString(message));
+        statusText.postDelayed(hideStatus, BRIEFLY_MS);
+    }
+
     private void setStatus(String message) {
+        statusText.removeCallbacks(hideStatus);
         if (message == null) {
             statusText.setVisibility(View.GONE);
         } else {
@@ -935,8 +999,15 @@ public final class MainActivity extends Activity {
                 || cameraDevice == null || captureSession == null) {
             return;
         }
+        if (rangefinderWide != null && target == lenses.get(0)) {
+            return; // There's no wider one for the patch.
+        }
         currentZoom = 1f;
         useLens(target);
+        if (rangefinderWide != null) {
+            rangefinderWide = nextWider();
+            rangefinder.clear();
+        }
         updateLensUi();
         if (lens.physicalId == null) {
             updateFocusSlider();
@@ -965,7 +1036,10 @@ public final class MainActivity extends Activity {
         lensColumn.setVisibility(lenses.size() > 1 ? View.VISIBLE : View.GONE);
         int selectedRow = lenses.size() - 1 - lenses.indexOf(lens);
         for (int row = 0; row < lensColumn.getChildCount(); row++) {
-            lensColumn.getChildAt(row).setSelected(row == selectedRow);
+            View button = lensColumn.getChildAt(row);
+            button.setSelected(row == selectedRow);
+            // The rangefinder needs a wider lens than the one in use.
+            button.setAlpha(rangefinderWide != null && row == lenses.size() - 1 ? 0.35f : 1f);
         }
         zoomLabel.setTranslationY(selectedRow * (int) (LENS_BUTTON_DP * density));
         updateZoomLabel();
@@ -1045,9 +1119,20 @@ public final class MainActivity extends Activity {
 
     /** Lens, zoom, focus and flashlight, the same for preview and photos. */
     private CaptureRequest.Builder newRequest(int template, Surface target) throws CameraAccessException {
-        CaptureRequest.Builder builder = lens.physicalId != null && Build.VERSION.SDK_INT >= 28
-                ? cameraDevice.createCaptureRequest(template, Collections.singleton(lens.physicalId))
-                : cameraDevice.createCaptureRequest(template);
+        Lens wide = rangefinderWide;
+        CaptureRequest.Builder builder;
+        if (wide != null && Build.VERSION.SDK_INT >= 28) {
+            builder = cameraDevice.createCaptureRequest(template,
+                    new java.util.HashSet<>(java.util.Arrays.asList(lens.physicalId, wide.physicalId)));
+            builder.addTarget(wideReader.getSurface());
+            setStabilization(builder);
+            builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+        } else if (lens.physicalId != null && Build.VERSION.SDK_INT >= 28) {
+            builder = cameraDevice.createCaptureRequest(template, Collections.singleton(lens.physicalId));
+        } else {
+            builder = cameraDevice.createCaptureRequest(template);
+        }
         builder.addTarget(target);
         builder.set(CaptureRequest.CONTROL_AF_MODE, manualFocusSupported
                 ? CaptureRequest.CONTROL_AF_MODE_OFF : CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
@@ -1067,6 +1152,11 @@ public final class MainActivity extends Activity {
         builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, currentFocusDistance);
         if (lens.physicalId != null && Build.VERSION.SDK_INT >= 28) {
             builder.setPhysicalCameraKey(CaptureRequest.LENS_FOCUS_DISTANCE, currentFocusDistance, lens.physicalId);
+            Lens wide = rangefinderWide;
+            if (wide != null) {
+                builder.setPhysicalCameraKey(CaptureRequest.LENS_FOCUS_DISTANCE,
+                        Math.min(currentFocusDistance, wide.minFocusDistance), wide.physicalId);
+            }
         }
     }
 
@@ -1081,8 +1171,15 @@ public final class MainActivity extends Activity {
             // On a locked lens, zoom is only a digital crop and 1 is its full
             // view. Leave the lens's own magnification out of the shared
             // setting too: with it in, the telephoto looked zoomed in at 1.
-            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom);
-            builder.setPhysicalCameraKey(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom, lens.physicalId);
+            Lens wide = rangefinderWide;
+            // With two lenses running it zooms both, so the app zooms instead.
+            float zoom = wide != null ? 1f : currentZoom;
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+            builder.setPhysicalCameraKey(CaptureRequest.CONTROL_ZOOM_RATIO, zoom, lens.physicalId);
+            if (wide != null) {
+                // The Pixel didn't zoom for other values here, but the patch was farther off.
+                builder.setPhysicalCameraKey(CaptureRequest.CONTROL_ZOOM_RATIO, 1f, wide.physicalId);
+            }
         }
     }
 
@@ -1129,9 +1226,10 @@ public final class MainActivity extends Activity {
             }
             characteristics = cameraManager.getCameraCharacteristics(cameraId);
             prepareCharacteristics();
+            // Room for a frame that waits for the rangefinder's other lens.
             previewReader = ImageReader.newInstance(
                     previewSizeCache.getWidth(), previewSizeCache.getHeight(),
-                    android.graphics.ImageFormat.YUV_420_888, 2);
+                    android.graphics.ImageFormat.YUV_420_888, 4);
             previewReader.setOnImageAvailableListener(this::onPreviewFrame, bgHandler);
             stillReader = ImageReader.newInstance(
                     stillSizeCache.getWidth(), stillSizeCache.getHeight(),
@@ -1174,6 +1272,14 @@ public final class MainActivity extends Activity {
             }
         }
         useLens(start);
+        if (rangefinderWide != null) {
+            // The lenses were just looked up again.
+            rangefinderWide = canRangefind() && lens != lenses.get(0) ? nextWider() : null;
+            if (rangefinderWide == null) {
+                currentFilter = Filters.NORMAL;
+            }
+            showRangefinder();
+        }
 
         torchStrengthSupported = false;
         maxTorchLevel = 1;
@@ -1272,30 +1378,36 @@ public final class MainActivity extends Activity {
         public void onDisconnected(CameraDevice device) {
             device.close();
             cameraDevice = null;
+            runOnUiThread(() -> leaveRangefinder());
         }
 
         @Override
         public void onError(CameraDevice device, int error) {
             device.close();
             cameraDevice = null;
-            runOnUiThread(() -> setStatus("Camera error (" + error + ")."));
+            Log.e(TAG, "Camera error " + error);
+            runOnUiThread(() -> {
+                if (!leaveRangefinder()) {
+                    setStatus("Camera error (" + error + ").");
+                }
+            });
         }
     };
 
     private void createSession() {
         CameraDevice device = cameraDevice;
-        if (device == null) {
+        if (device == null || previewReader == null) {
             return;
         }
         CameraCaptureSession.StateCallback callback = new CameraCaptureSession.StateCallback() {
             @Override
             public void onConfigured(CameraCaptureSession session) {
-                lensSwitching = false;
                 if (cameraDevice != device) {
+                    lensSwitching = false;
                     return; // The app was left while this was starting.
                 }
-                captureSession = session;
-                startRepeatingPreview();
+                startRepeatingPreview(session);
+                lensSwitching = false;
             }
 
             @Override
@@ -1306,7 +1418,17 @@ public final class MainActivity extends Activity {
         try {
             Surface preview = previewReader.getSurface();
             Surface still = stillReader.getSurface();
-            if (laserGridOn && Build.VERSION.SDK_INT >= 29) {
+            Lens wide = rangefinderWide;
+            if (wide != null && Build.VERSION.SDK_INT >= 28) {
+                prepareRangefinder(wide);
+                // No photo stream: only one stream for each lens is known to work.
+                OutputConfiguration main = new OutputConfiguration(preview);
+                main.setPhysicalCameraId(lens.physicalId);
+                OutputConfiguration patch = new OutputConfiguration(wideReader.getSurface());
+                patch.setPhysicalCameraId(wide.physicalId);
+                device.createCaptureSessionByOutputConfigurations(
+                        java.util.Arrays.asList(main, patch), callback, bgHandler);
+            } else if (laserGridOn && Build.VERSION.SDK_INT >= 29) {
                 List<OutputConfiguration> outputs = new ArrayList<>();
                 for (Surface surface : new Surface[]{preview, still}) {
                     OutputConfiguration output = new OutputConfiguration(surface);
@@ -1342,7 +1464,7 @@ public final class MainActivity extends Activity {
     /** If the phone won't lock onto a lens, say so and carry on without locking. */
     private void sessionFailed(CameraDevice device) {
         lensSwitching = false;
-        if (cameraDevice != device) {
+        if (cameraDevice != device || leaveRangefinder()) {
             return;
         }
         if (lens.physicalId == null) {
@@ -1360,7 +1482,7 @@ public final class MainActivity extends Activity {
     /** The laser grid comes and goes with the readout. The camera has to start
      * over for it, so that waits if something else is using the camera. */
     private void updateLaserGrid() {
-        boolean on = powerReadout.getVisibility() == View.VISIBLE;
+        boolean on = wantsLaserGrid();
         laserGrid.setVisibility(on ? View.VISIBLE : View.GONE);
         if (on != laserGridOn && Build.VERSION.SDK_INT >= 29 && !recording && !captureInProgress && !lensSwitching
                 && cameraDevice != null && captureSession != null) {
@@ -1372,10 +1494,354 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void startRepeatingPreview() {
+    private boolean wantsLaserGrid() {
+        return powerReadout.getVisibility() == View.VISIBLE && rangefinderWide == null;
+    }
+
+    // -------------------------------------------------------- Rangefinder --
+
+    /** It takes two lenses that can be used by themselves. */
+    private boolean canRangefind() {
+        return Build.VERSION.SDK_INT >= 28 && lenses.size() >= 2 && lenses.get(0).physicalId != null;
+    }
+
+    private Lens nextWider() {
+        return lenses.get(lenses.indexOf(lens) - 1);
+    }
+
+    /** The camera has to start over for this. False if it's busy. */
+    private boolean switchRangefinder(boolean on) {
+        if (recording || captureInProgress || lensSwitching || cameraDevice == null || captureSession == null
+                || on && !canRangefind()) {
+            return false;
+        }
+        lensSwitching = true;
+        captureSession = null;
+        if (on && lens == lenses.get(0)) {
+            currentZoom = 1f;
+            useLens(lenses.get(1));
+        }
+        rangefinderWide = on ? nextWider() : null;
+        showRangefinder();
+        updateLensUi();
+        createSession();
+        if (on && !rangefinder.knowsPositions()) {
+            showBriefly(R.string.rangefinder_no_positions);
+        }
+        return true;
+    }
+
+    private void showRangefinder() {
+        rangefinder.clear();
+        rangefinder.setVisibility(rangefinderWide != null ? View.VISIBLE : View.GONE);
+        laserGridOn = Build.VERSION.SDK_INT >= 29 && wantsLaserGrid();
+        laserGrid.clear();
+        laserGrid.setVisibility(laserGridOn ? View.VISIBLE : View.GONE);
+    }
+
+    private void prepareRangefinder(Lens wide) {
+        ImageReader reader = patchReaders.get(wide);
+        if (reader == null) {
+            StreamConfigurationMap map = wide.optics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            Size[] sizes = map != null ? map.getOutputSizes(android.graphics.ImageFormat.YUV_420_888) : null;
+            // Only a small part of it ends up in the patch, so it has to be big.
+            Size size = sizes == null || sizes.length == 0 ? previewSizeCache
+                    : chooseSizeUnderLongEdge(sizes, previewSizeCache, PATCH_LONG_EDGE);
+            reader = ImageReader.newInstance(size.getWidth(), size.getHeight(),
+                    android.graphics.ImageFormat.YUV_420_888, 4);
+            reader.setOnImageAvailableListener(this::onWideFrame, bgHandler);
+            patchReaders.put(wide, reader);
+        }
+        wideReader = reader;
+        float[] aim = loadAim(lens, wide);
+        rangefinder.setLenses(lens.optics, previewSizeCache, wide.optics,
+                new Size(reader.getWidth(), reader.getHeight()), aim[0], aim[1]);
+        alignRequested = false;
+        mainFocusActual = currentFocusDistance;
+        wideFocusActual = Math.min(currentFocusDistance, wide.minFocusDistance);
+        mainZoomActual = 1f;
+        wideZoomActual = 1f;
+        rangefinderWorks = false;
+        rangefinderOffset = "";
+        bgHandler.post(this::dropWaitingFrames);
+    }
+
+    /** If running two lenses fails, goes back to the normal view and starts the
+     * camera again. False if the rangefinder wasn't on. */
+    private boolean leaveRangefinder() {
+        if (rangefinderWide == null) {
+            return false;
+        }
+        Log.e(TAG, "Rangefinder failed with lens " + lens.physicalId);
+        stopRecording();
+        rangefinderWide = null;
+        currentFilter = Filters.NORMAL;
+        showRangefinder();
+        closeCamera();
+        if (bgHandler != null) {
+            tryOpenCamera();
+            showBriefly(R.string.rangefinder_failed);
+        }
+        return true;
+    }
+
+    /** Camera thread. */
+    private void onWideFrame(ImageReader reader) {
+        Image image = reader.acquireLatestImage();
+        if (image == null) {
+            return;
+        }
+        if (rangefinderWide == null || reader != wideReader) {
+            image.close(); // From before the lens was changed.
+            return;
+        }
+        if (waitingWide != null) {
+            waitingWide.close();
+        }
+        waitingWide = image;
+        showPair();
+    }
+
+    /** Shows both lenses' frames together, so that moving the phone doesn't pull
+     * the two images apart. Camera thread. */
+    private void showPair() {
+        if (waitingMain == null || waitingWide == null) {
+            return;
+        }
+        long ahead;
         try {
-            previewBuilder = newRequest(CameraDevice.TEMPLATE_PREVIEW, previewReader.getSurface());
-            captureSession.setRepeatingRequest(previewBuilder.build(), focusReporter, bgHandler);
+            ahead = waitingMain.getTimestamp() - waitingWide.getTimestamp();
+        } catch (IllegalStateException e) {
+            dropWaitingFrames(); // The camera was closed in the meantime.
+            return;
+        }
+        if (Math.abs(ahead) <= SAME_MOMENT_NANOS) {
+            Image main = waitingMain, wide = waitingWide;
+            waitingMain = null;
+            waitingWide = null;
+            try {
+                showFrame(main, wide);
+            } finally {
+                wide.close();
+            }
+        } else if (ahead > 0) {
+            waitingWide.close();
+            waitingWide = null;
+        } else {
+            waitingMain.close();
+            waitingMain = null;
+        }
+    }
+
+    private void dropWaitingFrames() {
+        if (waitingMain != null) {
+            waitingMain.close();
+            waitingMain = null;
+        }
+        if (waitingWide != null) {
+            waitingWide.close();
+            waitingWide = null;
+        }
+    }
+
+    /** Part of the wide lens's frame with the same curves as the preview. */
+    private Bitmap convertWide(Image image, Rect area) {
+        int width = area.width(), height = area.height();
+        if (wideBitmaps[0] == null || wideBitmaps[0].getWidth() != width || wideBitmaps[0].getHeight() != height) {
+            widePixels = new int[width * height];
+            for (int i = 0; i < wideBitmaps.length; i++) {
+                wideBitmaps[i] = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            }
+        }
+        runFilter(image, area, 1f, widePixels, 0f, null);
+        Bitmap bitmap = wideBitmaps[nextPreviewBitmap];
+        bitmap.setPixels(widePixels, 0, width, 0, 0, width, height);
+        return bitmap;
+    }
+
+    /** Takes note of what both lenses are really doing. Camera thread. */
+    private void readRangefinder(TotalCaptureResult total) {
+        Lens wide = rangefinderWide;
+        if (wide == null || Build.VERSION.SDK_INT < 28) {
+            return;
+        }
+        CaptureResult mainResult = total.getPhysicalCameraResults().get(lens.physicalId);
+        CaptureResult wideResult = total.getPhysicalCameraResults().get(wide.physicalId);
+        Float mainFocus = mainResult == null ? null : mainResult.get(CaptureResult.LENS_FOCUS_DISTANCE);
+        Float wideFocus = wideResult == null ? null : wideResult.get(CaptureResult.LENS_FOCUS_DISTANCE);
+        Float wideZoom = wideResult == null || Build.VERSION.SDK_INT < 30 ? null
+                : wideResult.get(CaptureResult.CONTROL_ZOOM_RATIO);
+        mainFocusActual = mainFocus != null ? mainFocus : currentFocusDistance;
+        wideFocusActual = wideFocus != null ? wideFocus : Math.min(currentFocusDistance, wide.minFocusDistance);
+        Float mainZoom = mainResult == null || Build.VERSION.SDK_INT < 30 ? null
+                : mainResult.get(CaptureResult.CONTROL_ZOOM_RATIO);
+        mainZoomActual = mainZoom != null ? mainZoom : 1f;
+        wideZoomActual = wideZoom != null ? wideZoom : 1f;
+        if (powerReadout.isShown()) {
+            rangefinderLive = "now: main " + live(mainResult) + ", patch " + live(wideResult);
+        }
+    }
+
+    /** Stabilization, and where the lens says its center is right now. */
+    private static String live(CaptureResult result) {
+        if (result == null) {
+            return "?";
+        }
+        Integer stabilizing = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE);
+        float[] k = Build.VERSION.SDK_INT >= 28 ? result.get(CaptureResult.LENS_INTRINSIC_CALIBRATION) : null;
+        return (stabilizing == null ? "OIS ?" : stabilizing == 0 ? "OIS off" : "OIS on")
+                + (k == null || k.length < 4 ? "" : String.format(java.util.Locale.US, " f %.0f at %.0f,%.0f",
+                k[0], k[2], k[3]))
+                + shifted(result);
+    }
+
+    /** How far stabilization has moved the picture, if the lens says. */
+    private static String shifted(CaptureResult result) {
+        OisSample[] samples = Build.VERSION.SDK_INT >= 28 ? result.get(CaptureResult.STATISTICS_OIS_SAMPLES) : null;
+        if (samples == null || samples.length == 0) {
+            return "";
+        }
+        OisSample last = samples[samples.length - 1];
+        return String.format(java.util.Locale.US, " shifted %.0f,%.0f", last.getXshift(), last.getYshift());
+    }
+
+    /** Off keeps the lenses still. Moving them would move the patch. */
+    private static void setStabilization(CaptureRequest.Builder builder) {
+        builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
+        if (Build.VERSION.SDK_INT >= 28) {
+            builder.set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CaptureRequest.STATISTICS_OIS_DATA_MODE_ON);
+        }
+    }
+
+    /** Which way the two lenses point is saved for each pair of them. */
+    private static String aimKey(Lens main, Lens wide) {
+        return main.physicalId + "-" + wide.physicalId;
+    }
+
+    private float[] loadAim(Lens main, Lens wide) {
+        android.content.SharedPreferences saved = getSharedPreferences("rangefinder", MODE_PRIVATE);
+        String key = aimKey(main, wide);
+        float[] usual = measuredAim(key);
+        return new float[]{saved.getFloat(key + "x", usual[0]), saved.getFloat(key + "y", usual[1])};
+    }
+
+    /** Measured by lining up something about 1 m away on one Pixel 10 Pro XL,
+     * and still good at a distance. Another one may differ, and other phones
+     * start from 0. */
+    private static float[] measuredAim(String key) {
+        if (Build.MODEL.equals("Pixel 10 Pro XL")) {
+            if (key.equals("2-3")) {
+                return new float[]{-0.01413f, 0.00353f}; // Main with wide.
+            }
+            if (key.equals("4-2")) {
+                return new float[]{0.00079f, -0.01893f}; // Telephoto with main.
+            }
+        }
+        return new float[]{0f, 0f};
+    }
+
+    /** What's saved for every pair, for the readout. */
+    private String describeAims() {
+        StringBuilder text = new StringBuilder();
+        List<Lens> all = lenses;
+        for (int i = 1; i < all.size(); i++) {
+            float[] aim = loadAim(all.get(i), all.get(i - 1));
+            // The frame's right is the phone's bottom, and its bottom is the
+            // phone's left. A lens that points up sees everything lower.
+            text.append(String.format(java.util.Locale.US,
+                    "\n%s with %s: patch lens points %.2f\u00b0 %s, %.2f\u00b0 %s (%.5f, %.5f)",
+                    formatZoomLabel(all.get(i).ratio), formatZoomLabel(all.get(i - 1).ratio),
+                    Math.toDegrees(Math.atan(Math.abs(aim[1]))), aim[1] < 0 ? "left" : "right",
+                    Math.toDegrees(Math.atan(Math.abs(aim[0]))), aim[0] < 0 ? "down" : "up", aim[0], aim[1]));
+        }
+        return text.toString();
+    }
+
+    private void saveAim(double x, double y) {
+        String key = aimKey(lens, rangefinderWide);
+        getSharedPreferences("rangefinder", MODE_PRIVATE).edit()
+                .putFloat(key + "x", (float) x).putFloat(key + "y", (float) y).apply();
+    }
+
+    /** Only with the readout on, so that a stray touch can't spoil it. */
+    private boolean canAlign() {
+        return rangefinderWide != null && captureSession != null && powerReadout.getVisibility() == View.VISIBLE;
+    }
+
+    /** Tapping lines the patch up with what's in focus. */
+    private void alignRangefinder() {
+        if (canAlign()) {
+            alignRequested = true;
+        }
+    }
+
+    private void resetAlignment() {
+        if (canAlign()) {
+            String key = aimKey(lens, rangefinderWide);
+            getSharedPreferences("rangefinder", MODE_PRIVATE).edit().remove(key + "x").remove(key + "y").apply();
+            float[] aim = loadAim(lens, rangefinderWide);
+            rangefinder.setAim(aim[0], aim[1]);
+            showBriefly(R.string.rangefinder_reset);
+        }
+    }
+
+    /** Once a second while the readout is up. Camera thread. */
+    private void measureRangefinder(Image main, Rect wideArea, float mainZoom) {
+        if (alignRequested) {
+            alignRequested = false;
+            Rangefinder.Offset offset = rangefinder.compare(previewPixels, main.getWidth(), main.getHeight(),
+                    widePixels, wideArea, rotationDegrees,
+                    mainFocusActual, mainZoom, wideFocusActual, wideZoomActual);
+            double[] aim = rangefinder.aimFor(offset, mainFocusActual, mainZoom);
+            CameraCaptureSession session = captureSession;
+            runOnUiThread(() -> {
+                if (session == null || captureSession != session || rangefinderWide == null) {
+                    return;
+                }
+                if (aim == null) {
+                    showBriefly(R.string.rangefinder_no_match);
+                } else {
+                    rangefinder.setAim(aim[0], aim[1]);
+                    saveAim(aim[0], aim[1]);
+                    showBriefly(R.string.rangefinder_aligned);
+                }
+            });
+        }
+        long now = System.nanoTime();
+        if (!powerReadout.isShown() || now - measuredNanos < 1_000_000_000L) {
+            return;
+        }
+        measuredNanos = now;
+        rangefinderOffset = rangefinder.measure(previewPixels, main.getWidth(), main.getHeight(),
+                widePixels, wideArea, rotationDegrees,
+                mainFocusActual, mainZoom, wideFocusActual, wideZoomActual);
+    }
+
+    private String describeRangefinder() {
+        return rangefinderWide == null ? "" : String.format(java.util.Locale.US,
+                "\n%s\npatch focus %s, zoom %.2f, cameras say %.2f and %.2f\npatch should move %s\n%s%s",
+                rangefinder.describe(mainFocusActual, mainZoomActual * currentZoom),
+                centimeters(wideFocusActual), currentZoom, mainZoomActual, wideZoomActual, rangefinderOffset, rangefinderLive, describeAims());
+    }
+
+    private void startRepeatingPreview(CameraCaptureSession started) {
+        ImageReader reader = previewReader;
+        if (reader == null) {
+            return;
+        }
+        try {
+            CaptureRequest.Builder builder = newRequest(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
+            started.setRepeatingRequest(builder.build(), focusReporter, bgHandler);
+            // Only now, so that focus and zoom can't be set on a request for other lenses.
+            previewBuilder = builder;
+            captureSession = started;
+            if (rangefinderWide != null) {
+                previewView.postDelayed(() -> {
+                    if (captureSession == started && !rangefinderWorks) {
+                        leaveRangefinder();
+                    }
+                }, RANGEFINDER_GIVE_UP_MS);
+            }
             runOnUiThread(() -> {
                 torchSlider.setMax(Math.max(1, maxTorchLevel - 1));
                 torchSlider.setProgress(Math.max(0, torchLevel - 1));
@@ -1384,9 +1850,13 @@ public final class MainActivity extends Activity {
                 updateFocusSlider();
                 updateLensUi();
             });
-        } catch (CameraAccessException | IllegalStateException e) {
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
             Log.e(TAG, "Couldn't start the live preview", e);
-            runOnUiThread(() -> setStatus("Couldn't start the live preview."));
+            runOnUiThread(() -> {
+                if (!leaveRangefinder()) {
+                    setStatus("Couldn't start the live preview.");
+                }
+            });
         }
     }
 
@@ -1400,14 +1870,27 @@ public final class MainActivity extends Activity {
             cameraDevice.close();
             cameraDevice = null;
         }
+        List<ImageReader> readers = new ArrayList<>(patchReaders.values());
+        patchReaders.clear();
         if (previewReader != null) {
-            previewReader.close();
+            readers.add(previewReader);
             previewReader = null;
         }
         if (stillReader != null) {
-            stillReader.close();
+            readers.add(stillReader);
             stillReader = null;
         }
+        Runnable close = () -> {
+            dropWaitingFrames();
+            for (ImageReader reader : readers) {
+                reader.close();
+            }
+        };
+        // On the camera thread, so that none is closed while a frame is being read.
+        if (bgHandler == null || !bgHandler.post(close)) {
+            close.run();
+        }
+        wideReader = null;
     }
 
     /** Width / height of the part of the picture that's kept, or 0 for all of it. */
@@ -1522,6 +2005,7 @@ public final class MainActivity extends Activity {
         @Override
         public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request,
                                        TotalCaptureResult total) {
+            readRangefinder(total);
             Lens l = lens;
             if (!powerReadout.isShown() || l.optics == null) {
                 return;
@@ -1549,7 +2033,7 @@ public final class MainActivity extends Activity {
                             : calibration == 1 ? "approximate" : "calibrated",
                     centimeters(currentFocusDistance + sharpDiopters()),
                     centimeters(currentFocusDistance - sharpDiopters()),
-                    focalLengths == null ? 0f : focalLengths[0], effective));
+                    focalLengths == null ? 0f : focalLengths[0], effective) + describeRangefinder());
         }
     };
 
@@ -1664,6 +2148,20 @@ public final class MainActivity extends Activity {
         if (image == null) {
             return;
         }
+        if (rangefinderWide == null) {
+            showFrame(image, null);
+            return;
+        }
+        if (waitingMain != null) {
+            waitingMain.close();
+        }
+        waitingMain = image;
+        showPair();
+    }
+
+    /** Filters a frame, puts it on screen and closes it. The wide lens's frame
+     * is for the rangefinder, or null. */
+    private void showFrame(Image image, Image wideImage) {
         try {
             if (previewFrameWaiting) {
                 return; // The screen is behind, so this one would never be seen.
@@ -1677,16 +2175,36 @@ public final class MainActivity extends Activity {
                     previewBitmaps[i] = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                 }
             }
+            // Pinching may change it before this frame is on screen.
+            float appZoom = wideImage != null ? currentZoom : 1f;
+            float mainZoom = mainZoomActual * appZoom;
             float aspect = cropAspect();
             bananaPlacement = placeBanana(aspect);
-            runFilter(image, previewPixels, aspect, bananaPlacement);
+            runFilter(image, null, appZoom, previewPixels, aspect, bananaPlacement);
             nextPreviewBitmap = (nextPreviewBitmap + 1) % previewBitmaps.length;
             Bitmap bitmap = previewBitmaps[nextPreviewBitmap];
             bitmap.setPixels(previewPixels, 0, width, 0, 0, width, height);
+            Rect wideArea = wideImage == null ? null
+                    : rangefinder.wideArea(mainFocusActual, mainZoom, wideFocusActual, wideZoomActual);
+            if (wideArea != null && !new Rect(0, 0, wideImage.getWidth(), wideImage.getHeight()).contains(wideArea)) {
+                wideArea = null; // The lens was just changed.
+            }
+            Bitmap wideBitmap = wideArea != null ? convertWide(wideImage, wideArea) : null;
+            if (wideArea != null) {
+                measureRangefinder(image, wideArea, mainZoom);
+            }
+            Rect shownArea = wideArea;
             powerReadout.countFrame(System.nanoTime() - start);
             previewFrameWaiting = true;
             runOnUiThread(() -> {
                 previewView.setFrame(bitmap, rotationDegrees);
+                if (wideImage != null) {
+                    rangefinderWorks = true;
+                }
+                if (wideBitmap != null && rangefinderWide != null) {
+                    rangefinder.show(wideBitmap, shownArea, mainFocusActual, mainZoom,
+                            wideFocusActual, wideZoomActual);
+                }
                 updateBananaNote();
                 updateRecordingLabel();
                 previewFrameWaiting = false;
@@ -1713,7 +2231,7 @@ public final class MainActivity extends Activity {
         Bitmap finalBitmap;
         try {
             int[] filtered = new int[image.getWidth() * image.getHeight()];
-            runFilter(image, filtered, stillCropAspect, stillBanana);
+            runFilter(image, null, 1f, filtered, stillCropAspect, stillBanana);
             Bitmap bitmap = Bitmap.createBitmap(filtered, image.getWidth(), image.getHeight(), Bitmap.Config.ARGB_8888);
             finalBitmap = cropToAspect(rotateBitmap(bitmap, rotationDegrees), stillCropAspect);
         } finally {
@@ -1722,19 +2240,25 @@ public final class MainActivity extends Activity {
         savePhoto(finalBitmap);
     }
 
-    /** Fills pixels with the camera image, banana and all, filtered. */
-    private void runFilter(Image image, int[] pixels, float aspect, Banana.Placement placement) {
+    /** Fills pixels with the camera image, or just an area of it, banana and
+     * all, zoomed and filtered. */
+    private void runFilter(Image image, Rect area, float zoom, int[] pixels, float aspect, Banana.Placement placement) {
         int filterId = currentFilter;
+        int width = area != null ? area.width() : image.getWidth();
+        int height = area != null ? area.height() : image.getHeight();
         Image.Plane[] planes = image.getPlanes();
         Filters.yuvToArgb(planes[0].getBuffer(), planes[0].getRowStride(), planes[0].getPixelStride(),
                 planes[1].getBuffer(), planes[2].getBuffer(),
                 planes[1].getRowStride(), planes[1].getPixelStride(),
-                image.getWidth(), image.getHeight(), pixels);
+                area != null ? area.left : 0, area != null ? area.top : 0, width, height, pixels);
+        if (zoom > 1f) {
+            Filters.enlarge(pixels, width, height, zoom);
+        }
         if (placement != null) {
-            banana.drawInto(pixels, image.getWidth(), image.getHeight(), rotationDegrees, aspect, placement);
+            banana.drawInto(pixels, width, height, rotationDegrees, aspect, placement);
         }
         int[][] luts = curveEditorView.getCurves().lut;
-        Filters.apply(filterId, pixels, image.getWidth(), image.getHeight(),
+        Filters.apply(filterId, pixels, width, height,
                 filterIntensity[filterId], EDGE_FREQUENCY, luts[CurveEditorView.MASTER],
                 luts[CurveEditorView.RED], luts[CurveEditorView.GREEN], luts[CurveEditorView.BLUE]);
     }
@@ -1763,6 +2287,10 @@ public final class MainActivity extends Activity {
 
     private void capturePhoto() {
         if (recording || captureInProgress || cameraDevice == null || captureSession == null) {
+            return;
+        }
+        if (rangefinderWide != null) {
+            showBriefly(R.string.rangefinder_no_photos);
             return;
         }
         captureInProgress = true;
