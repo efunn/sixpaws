@@ -12,7 +12,8 @@ public final class PreviewView extends View {
     private Bitmap frame;
     private int rotation;
     private boolean showWholeFrame = false;
-    private float frameScale = 0f;
+    /** The camera thread reads it too, so it only ever changes to a finished value. */
+    private volatile float frameScale = 0f;
     private final Matrix drawMatrix = new Matrix();
 
     public PreviewView(Context context) {
@@ -47,8 +48,8 @@ public final class PreviewView extends View {
 
     private void updateMatrix() {
         drawMatrix.reset();
-        frameScale = 0f;
         if (frame == null || getWidth() == 0 || getHeight() == 0) {
+            frameScale = 0f;
             return;
         }
         boolean sideways = rotation % 180 != 0;

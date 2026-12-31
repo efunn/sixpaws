@@ -132,13 +132,20 @@ final class VideoRecorder {
         return upright;
     }
 
-    void add(Bitmap frame, long nanos) {
+    /** The patch is the rangefinder's, or null. */
+    void add(Bitmap frame, Rangefinder.Patch patch, long nanos) {
         drain(false);
         int index = codec.dequeueInputBuffer(5_000);
         if (index < 0) {
             return; // The encoder is behind. Skipping a frame beats falling further behind.
         }
         canvas.drawBitmap(frame, matrix, smooth);
+        if (patch != null) {
+            canvas.save();
+            canvas.concat(matrix);
+            patch.draw(canvas);
+            canvas.restore();
+        }
         upright.getPixels(pixels, 0, width, 0, 0, width, height);
         Filters.argbToYuv(pixels, width, height, y, u, v);
         Image image = codec.getInputImage(index);

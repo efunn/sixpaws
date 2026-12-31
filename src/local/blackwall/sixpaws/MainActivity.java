@@ -9,6 +9,7 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Rect;
@@ -218,6 +219,8 @@ public final class MainActivity extends Activity {
      * closed: the camera thread may still be reading from the one before. */
     private final java.util.Map<Lens, ImageReader> patchReaders = new java.util.HashMap<>();
     private volatile boolean alignRequested = false;
+    /** The next pair of frames is to be saved as a photo. */
+    private volatile boolean pairPhotoRequested = false;
     private long measuredNanos;
     private volatile String rangefinderOffset = "";
     private volatile String rangefinderLive = "";
@@ -1574,6 +1577,9 @@ public final class MainActivity extends Activity {
         }
         Log.e(TAG, "Rangefinder failed with lens " + lens.physicalId);
         stopRecording();
+        if (captureInProgress) {
+            finishCapture();
+        }
         rangefinderWide = null;
         currentFilter = Filters.NORMAL;
         showRangefinder();
@@ -2193,7 +2199,8 @@ public final class MainActivity extends Activity {
             if (wideArea != null) {
                 measureRangefinder(image, wideArea, mainZoom);
             }
-            Rect shownArea = wideArea;
+            Rangefinder.Patch patch = wideArea == null ? null
+                    : rangefinder.place(wideBitmap, wideArea, mainFocusActual, mainZoom, wideFocusActual, wideZoomActual);
             powerReadout.countFrame(System.nanoTime() - start);
             previewFrameWaiting = true;
             runOnUiThread(() -> {
@@ -2201,9 +2208,8 @@ public final class MainActivity extends Activity {
                 if (wideImage != null) {
                     rangefinderWorks = true;
                 }
-                if (wideBitmap != null && rangefinderWide != null) {
-                    rangefinder.show(wideBitmap, shownArea, mainFocusActual, mainZoom,
-                            wideFocusActual, wideZoomActual);
+                if (patch != null && rangefinderWide != null) {
+                    rangefinder.show(patch);
                 }
                 updateBananaNote();
                 updateRecordingLabel();
@@ -2211,15 +2217,31 @@ public final class MainActivity extends Activity {
             });
             if (recorder != null) {
                 try {
-                    recorder.add(bitmap, image.getTimestamp());
+                    recorder.add(bitmap, patch, image.getTimestamp());
                 } catch (RuntimeException e) {
                     Log.e(TAG, "Recording failed", e);
                     finishRecording();
                 }
             }
+            if (pairPhotoRequested && wideImage != null) {
+                pairPhotoRequested = false;
+                savePairPhoto(bitmap, patch, aspect);
+            }
         } finally {
             image.close();
         }
+    }
+
+    /** There's no photo stream next to the rangefinder's two, so its photos are
+     * preview frames. Camera thread. */
+    private void savePairPhoto(Bitmap frame, Rangefinder.Patch patch, float aspect) {
+        Bitmap copy = frame.copy(Bitmap.Config.ARGB_8888, true);
+        if (patch != null) {
+            patch.draw(new Canvas(copy));
+        }
+        Bitmap photo = cropToAspect(rotateBitmap(copy, rotationDegrees), aspect);
+        // After the camera has its frames back.
+        bgHandler.post(() -> savePhoto(photo));
     }
 
     private void onStillFrame(ImageReader reader) {
@@ -2289,12 +2311,12 @@ public final class MainActivity extends Activity {
         if (recording || captureInProgress || cameraDevice == null || captureSession == null) {
             return;
         }
-        if (rangefinderWide != null) {
-            showBriefly(R.string.rangefinder_no_photos);
-            return;
-        }
         captureInProgress = true;
         shutterButton.setEnabled(false);
+        if (rangefinderWide != null) {
+            pairPhotoRequested = true;
+            return;
+        }
         stillCropAspect = cropAspect();
         stillBanana = bananaPlacement;
         try {
@@ -2319,6 +2341,7 @@ public final class MainActivity extends Activity {
     }
 
     private void finishCapture() {
+        pairPhotoRequested = false;
         captureInProgress = false;
         shutterButton.setEnabled(true);
     }

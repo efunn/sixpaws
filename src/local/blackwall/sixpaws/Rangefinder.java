@@ -19,7 +19,7 @@ import java.util.Locale;
  * The double image of a rangefinder camera: a patch in the middle of the preview
  * where a wider lens's picture lies half see-through over the main one. It's
  * placed so that things at the focus distance line up and everything else is
- * doubled. Only on screen, never in videos.
+ * doubled. Photos and videos get it too.
  *
  * Where it goes follows from the focus distance and where the phone says its
  * lenses are. Which way they point has to be found once for each pair, by lining
@@ -147,20 +147,42 @@ final class Rangefinder extends View {
         }
     }
 
+    /** The patch for one frame, the same for the screen, photos and videos.
+     * Never changes, so any thread can draw it. */
+    static final class Patch {
+        private final Bitmap wideFrame;
+        private final Matrix wideToMain;
+        private final RectF edge;
+        private final Paint half = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        private Patch(Bitmap wideFrame, Matrix wideToMain, RectF edge, float lineWidth) {
+            this.wideFrame = wideFrame;
+            this.wideToMain = wideToMain;
+            this.edge = edge;
+            half.setAlpha(128);
+            outline.setStyle(Paint.Style.STROKE);
+            outline.setColor(Color.argb(110, 255, 255, 255));
+            outline.setStrokeWidth(lineWidth);
+        }
+
+        /** Onto a canvas that's measured in main frame pixels. */
+        void draw(Canvas canvas) {
+            canvas.save();
+            canvas.clipRect(edge);
+            canvas.drawBitmap(wideFrame, wideToMain, half);
+            canvas.restore();
+            canvas.drawRect(edge, outline);
+        }
+    }
+
     private final PreviewView preview;
-    private final Paint half = new Paint(Paint.FILTER_BITMAP_FLAG);
-    private final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Matrix wideToMain = new Matrix();
-    private final RectF patch = new RectF();
     private volatile Pair pair;
-    private Bitmap wideFrame;
+    private Patch shown;
 
     Rangefinder(Context context, PreviewView preview) {
         super(context);
         this.preview = preview;
-        half.setAlpha(128);
-        outline.setStyle(Paint.Style.STROKE);
-        outline.setColor(Color.argb(110, 255, 255, 255));
     }
 
     void setLenses(CameraCharacteristics main, Size mainFrame, CameraCharacteristics wide, Size wideFrame,
@@ -244,27 +266,33 @@ final class Rangefinder extends View {
                 ? null : new Rect(x, y, x + width, y + height);
     }
 
-    /** Shows this part of the wide lens's frame, lined up for the focus distance. */
-    void show(Bitmap frame, Rect area, float diopters, float mainZoom, float wideDiopters, float wideZoom) {
+    /** Lines up this part of the wide lens's frame for the focus distance. Null
+     * without lenses. */
+    Patch place(Bitmap frame, Rect area, float diopters, float mainZoom, float wideDiopters, float wideZoom) {
         Pair p = pair;
         if (p == null) {
-            return;
+            return null;
         }
         double[] m = invert(p.mainToWide(diopters, mainZoom, wideDiopters, wideZoom));
         float[] values = new float[9];
         for (int i = 0; i < 9; i++) {
             values[i] = (float) (m[i] / m[8]);
         }
+        Matrix wideToMain = new Matrix();
         wideToMain.setValues(values);
         wideToMain.preTranslate(area.left, area.top);
-        patch.set(patch(p.main.frame));
-        wideFrame = frame;
+        float scale = preview.frameScale();
+        float lineWidth = scale > 0f ? getResources().getDisplayMetrics().density / scale : 1f;
+        return new Patch(frame, wideToMain, patch(p.main.frame), lineWidth);
+    }
+
+    void show(Patch patch) {
+        shown = patch;
         invalidate();
     }
 
     void clear() {
-        wideFrame = null;
-        invalidate();
+        show(null);
     }
 
     /**
@@ -371,18 +399,12 @@ final class Rangefinder extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        float scale = preview.frameScale();
-        if (wideFrame == null || scale <= 0f) {
+        if (shown == null || preview.frameScale() <= 0f) {
             return;
         }
         canvas.save();
         canvas.concat(preview.frameMatrix());
-        canvas.save();
-        canvas.clipRect(patch);
-        canvas.drawBitmap(wideFrame, wideToMain, half);
-        canvas.restore();
-        outline.setStrokeWidth(getResources().getDisplayMetrics().density / scale);
-        canvas.drawRect(patch, outline);
+        shown.draw(canvas);
         canvas.restore();
     }
 
