@@ -26,6 +26,7 @@ import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
@@ -198,6 +199,8 @@ public final class MainActivity extends Activity {
     private ImageView deletePointButton;
     private TextView resetTab;
     private PowerReadout powerReadout;
+    private LaserGrid laserGrid;
+    private volatile boolean laserGridOn = false;
     private final List<TextView> curveTabs = new ArrayList<>();
 
     private GestureDetector gestureDetector;
@@ -275,6 +278,10 @@ public final class MainActivity extends Activity {
 
         previewView = new PreviewView(this);
         root.addView(previewView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        laserGrid = new LaserGrid(this, previewView);
+        laserGrid.setVisibility(View.GONE);
+        root.addView(laserGrid, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         statusText = new TextView(this);
@@ -435,6 +442,7 @@ public final class MainActivity extends Activity {
         shutterButton.setOnTouchListener(new SwipeLeftListener(SHUTTER_SWIPE_DP * density, this::startRecording));
         shutterButton.setOnLongClickListener(v -> {
             powerReadout.toggle();
+            updateLaserGrid();
             return true;
         });
         controlsRow.addView(shutterButton);
@@ -1046,6 +1054,9 @@ public final class MainActivity extends Activity {
         setFocus(builder);
         setZoom(builder);
         setTorch(builder);
+        if (laserGridOn && Build.VERSION.SDK_INT >= 29) {
+            LaserGrid.enable(builder);
+        }
         return builder;
     }
 
@@ -1295,7 +1306,23 @@ public final class MainActivity extends Activity {
         try {
             Surface preview = previewReader.getSurface();
             Surface still = stillReader.getSurface();
-            if (lens.physicalId != null && Build.VERSION.SDK_INT >= 28) {
+            if (laserGridOn && Build.VERSION.SDK_INT >= 29) {
+                List<OutputConfiguration> outputs = new ArrayList<>();
+                for (Surface surface : new Surface[]{preview, still}) {
+                    OutputConfiguration output = new OutputConfiguration(surface);
+                    if (lens.physicalId != null) {
+                        output.setPhysicalCameraId(lens.physicalId);
+                    }
+                    outputs.add(output);
+                }
+                SessionConfiguration session = new SessionConfiguration(
+                        SessionConfiguration.SESSION_REGULAR, outputs, bgHandler::post, callback);
+                CaptureRequest.Builder settings = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                if (LaserGrid.enable(settings)) {
+                    session.setSessionParameters(settings.build());
+                }
+                device.createCaptureSession(session);
+            } else if (lens.physicalId != null && Build.VERSION.SDK_INT >= 28) {
                 List<OutputConfiguration> outputs = new ArrayList<>();
                 for (Surface surface : new Surface[]{preview, still}) {
                     OutputConfiguration output = new OutputConfiguration(surface);
@@ -1328,6 +1355,21 @@ public final class MainActivity extends Activity {
         closeCamera();
         tryOpenCamera();
         setStatus("This phone won't lock onto a lens.");
+    }
+
+    /** The laser grid comes and goes with the readout. The camera has to start
+     * over for it, so that waits if something else is using the camera. */
+    private void updateLaserGrid() {
+        boolean on = powerReadout.getVisibility() == View.VISIBLE;
+        laserGrid.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (on != laserGridOn && Build.VERSION.SDK_INT >= 29 && !recording && !captureInProgress && !lensSwitching
+                && cameraDevice != null && captureSession != null) {
+            laserGridOn = on;
+            laserGrid.clear();
+            lensSwitching = true;
+            captureSession = null;
+            createSession();
+        }
     }
 
     private void startRepeatingPreview() {
@@ -1484,6 +1526,7 @@ public final class MainActivity extends Activity {
             if (!powerReadout.isShown() || l.optics == null) {
                 return;
             }
+            showLaserGrid(total);
             CaptureResult result = total;
             if (l.physicalId != null && Build.VERSION.SDK_INT >= 28) {
                 CaptureResult own = total.getPhysicalCameraResults().get(l.physicalId);
@@ -1509,6 +1552,19 @@ public final class MainActivity extends Activity {
                     focalLengths == null ? 0f : focalLengths[0], effective));
         }
     };
+
+    /** Camera thread. */
+    private void showLaserGrid(TotalCaptureResult total) {
+        float[] distances = laserGridOn && Build.VERSION.SDK_INT >= 29 ? LaserGrid.read(total) : null;
+        float focal = focalMeters();
+        float pixel = framePixelMeters();
+        if (distances == null || focal <= 0f || pixel <= 0f) {
+            return;
+        }
+        // Focusing closer moves the lens away from the sensor, which narrows the view.
+        float focalPixels = focal / (1f - focal * currentFocusDistance) / pixel;
+        runOnUiThread(() -> laserGrid.show(distances, focalPixels));
+    }
 
     private static String centimeters(float diopters) {
         return diopters <= 0f ? "infinity" : String.format(java.util.Locale.US, "%.1f cm", 100f / diopters);

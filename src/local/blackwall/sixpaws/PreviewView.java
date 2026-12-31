@@ -12,6 +12,7 @@ public final class PreviewView extends View {
     private Bitmap frame;
     private int rotation;
     private boolean showWholeFrame = false;
+    private float frameScale = 0f;
     private final Matrix drawMatrix = new Matrix();
 
     public PreviewView(Context context) {
@@ -34,8 +35,14 @@ public final class PreviewView extends View {
         invalidate();
     }
 
+    /** Screen pixels per camera frame pixel, or 0 before the first frame. */
+    public float frameScale() {
+        return frameScale;
+    }
+
     private void updateMatrix() {
         drawMatrix.reset();
+        frameScale = 0f;
         if (frame == null || getWidth() == 0 || getHeight() == 0) {
             return;
         }
@@ -43,6 +50,7 @@ public final class PreviewView extends View {
         float scaleX = getWidth() / (float) (sideways ? frame.getHeight() : frame.getWidth());
         float scaleY = getHeight() / (float) (sideways ? frame.getWidth() : frame.getHeight());
         float scale = showWholeFrame ? Math.min(scaleX, scaleY) : Math.max(scaleX, scaleY);
+        frameScale = scale;
         drawMatrix.setTranslate(-frame.getWidth() / 2f, -frame.getHeight() / 2f);
         drawMatrix.postRotate(rotation);
         drawMatrix.postScale(scale, scale);
