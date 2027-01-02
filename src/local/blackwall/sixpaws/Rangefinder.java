@@ -34,6 +34,7 @@ final class Rangefinder extends View {
     private static final int REACH_ACROSS = 90;
     private static final int REACH_DOWN = 80;
     private static final float SURE_MATCH = 0.8f;
+    private static final float SECOND_PEAK = 0.05f;
     /** A back camera's axes: the frame's right is the phone's bottom, and its
      * bottom is the phone's left. The Pixel 10 Pro XL also gives each lens's
      * exact rotation, but its pictures seem to be straightened already:
@@ -132,10 +133,11 @@ final class Rangefinder extends View {
 
         /** From main frame pixels to the wide frame pixels that show the same
          * thing, if it's at the given distance. */
-        double[] mainToWide(double diopters, double mainZoom, double wideDiopters, double wideZoom) {
+        double[] mainToWide(double diopters, double mainZoom, double wideDiopters, double wideZoom,
+                            double swayX, double swayY) {
             double[] toWide = multiply(wide.toFrame(wideDiopters, wideZoom), wide.rotation);
             double[] result = multiply(multiply(toWide, transpose(main.rotation)),
-                    multiply(new double[]{1, 0, aimX, 0, 1, aimY, 0, 0, 1},
+                    multiply(new double[]{1, 0, aimX + swayX, 0, 1, aimY + swayY, 0, 0, 1},
                             invert(main.toFrame(diopters, mainZoom))));
             // The nearer it is, the more it matters that the lenses are apart.
             for (int row = 0; row < 3; row++) {
@@ -179,6 +181,8 @@ final class Rangefinder extends View {
     private final PreviewView preview;
     private volatile Pair pair;
     private Patch shown;
+    /** What stabilization adds to the aim in this frame. Camera thread. */
+    private double swayX, swayY;
 
     Rangefinder(Context context, PreviewView preview) {
         super(context);
@@ -197,23 +201,38 @@ final class Rangefinder extends View {
         }
     }
 
-    /** The aim that would take away this offset, or null if there was no clear match. */
+    /** How stabilization has turned the lenses' views apart in the next frame,
+     * in the same terms as the aim. Camera thread. */
+    void setSway(double x, double y) {
+        swayX = x;
+        swayY = y;
+    }
+
+    /** The aim, sway included, that would take away this offset, or null if there was no clear match. */
     double[] aimFor(Offset offset, float diopters, float mainZoom) {
         Pair p = pair;
-        if (p == null || offset.match < SURE_MATCH) {
+        if (p == null || offset.match < SURE_MATCH || offset.doubtful) {
             return null;
         }
         double[] k = p.main.toFrame(diopters, mainZoom);
-        return new double[]{p.aimX - offset.x / k[0], p.aimY - offset.y / k[4]};
+        return new double[]{p.aimX + swayX - offset.x / k[0], p.aimY + swayY - offset.y / k[4]};
     }
 
     /** How far the patch would have to move to match what's under it, in main
      * frame pixels, and how alike they are then, up to 1. */
     static final class Offset {
-        final int x, y;
+        final float x, y;
         final float match;
+        /** Somewhere else matches about as well, or it may lie farther away
+         * than was searched, so this may well be the wrong place. */
+        final boolean doubtful;
 
-        Offset(int x, int y, float match) {
+        Offset(float x, float y, float match) {
+            this(x, y, match, false);
+        }
+
+        Offset(float x, float y, float match, boolean doubtful) {
+            this.doubtful = doubtful;
             this.x = x;
             this.y = y;
             this.match = match;
@@ -245,7 +264,7 @@ final class Rangefinder extends View {
         if (p == null) {
             return null;
         }
-        double[] m = p.mainToWide(diopters, mainZoom, wideDiopters, wideZoom);
+        double[] m = p.mainToWide(diopters, mainZoom, wideDiopters, wideZoom, swayX, swayY);
         RectF area = patch(p.main.frame);
         double left = Double.MAX_VALUE, top = Double.MAX_VALUE, right = 0, bottom = 0;
         for (float x : new float[]{area.left, area.right}) {
@@ -273,7 +292,7 @@ final class Rangefinder extends View {
         if (p == null) {
             return null;
         }
-        double[] m = invert(p.mainToWide(diopters, mainZoom, wideDiopters, wideZoom));
+        double[] m = invert(p.mainToWide(diopters, mainZoom, wideDiopters, wideZoom, swayX, swayY));
         float[] values = new float[9];
         for (int i = 0; i < 9; i++) {
             values[i] = (float) (m[i] / m[8]);
@@ -305,7 +324,7 @@ final class Rangefinder extends View {
         if (p == null || p.main.frame.getWidth() != mainWidth) {
             return new Offset(0, 0, 0f);
         }
-        double[] m = p.mainToWide(diopters, mainZoom, wideDiopters, wideZoom);
+        double[] m = p.mainToWide(diopters, mainZoom, wideDiopters, wideZoom, swayX, swayY);
         RectF area = patch(p.main.frame);
         int left = (int) area.left, top = (int) area.top;
         int columns = (int) area.width() / SAMPLE_STEP, rows = (int) area.height() / SAMPLE_STEP;
@@ -315,9 +334,10 @@ final class Rangefinder extends View {
         float sum = 0, squares = 0;
         for (int i = 0; i < count; i++) {
             int x = left + i % columns * SAMPLE_STEP, y = top + i / columns * SAMPLE_STEP;
-            double depth = m[6] * x + m[7] * y + m[8];
-            int wideX = (int) Math.floor((m[0] * x + m[1] * y + m[2]) / depth) - wideArea.left;
-            int wideY = (int) Math.floor((m[3] * x + m[4] * y + m[5]) / depth) - wideArea.top;
+            double middleX = x + 0.5, middleY = y + 0.5;
+            double depth = m[6] * middleX + m[7] * middleY + m[8];
+            int wideX = (int) Math.floor((m[0] * middleX + m[1] * middleY + m[2]) / depth) - wideArea.left;
+            int wideY = (int) Math.floor((m[3] * middleX + m[4] * middleY + m[5]) / depth) - wideArea.top;
             if (wideX < 0 || wideY < 0 || wideX >= wideArea.width() || wideY >= wideArea.height()) {
                 return new Offset(0, 0, 0f); // It reaches past the wider lens's view.
             }
@@ -333,19 +353,12 @@ final class Rangefinder extends View {
         int reachY = Math.min(sideways ? REACH_ACROSS : REACH_DOWN, Math.min(top, mainHeight - top - (int) area.height()) - 1);
         float best = 0;
         int bestX = 0, bestY = 0;
+        int across = reachX + 1, down = reachY + 1;
+        float[] matches = new float[across * down];
         for (int dy = -reachY; dy <= reachY; dy += 2) {
             for (int dx = -reachX; dx <= reachX; dx += 2) {
-                int shift = dy * mainWidth + dx;
-                float mainSum = 0, mainSquares = 0, both = 0;
-                for (int i = 0; i < count; i++) {
-                    int value = (main[at[i] + shift] >> 8) & 0xFF;
-                    mainSum += value;
-                    mainSquares += value * value;
-                    both += value * (seen[i] - mean);
-                }
-                float mainSpread = mainSquares - mainSum * mainSum / count;
-                // 1 if they're the same but for brightness and contrast.
-                float match = (float) (both / Math.sqrt(Math.max(1f, mainSpread * spread)));
+                float match = match(main, at, dy * mainWidth + dx, seen, mean, spread);
+                matches[(dy + reachY) / 2 * across + (dx + reachX) / 2] = match;
                 if (match > best) {
                     best = match;
                     bestX = dx;
@@ -353,7 +366,59 @@ final class Rangefinder extends View {
                 }
             }
         }
-        return new Offset(bestX, bestY, best);
+        // Only every other pixel was tried, so look between them.
+        float acrossBefore = match(main, at, bestY * mainWidth + bestX - 1, seen, mean, spread);
+        float acrossAfter = match(main, at, bestY * mainWidth + bestX + 1, seen, mean, spread);
+        float downBefore = match(main, at, (bestY - 1) * mainWidth + bestX, seen, mean, spread);
+        float downAfter = match(main, at, (bestY + 1) * mainWidth + bestX, seen, mean, spread);
+        return new Offset(bestX + peak(acrossBefore, best, acrossAfter),
+                bestY + peak(downBefore, best, downAfter), best,
+                doubtful(matches, across, down));
+    }
+
+    /** Whether there's a second peak nearly as high as the best, as in a
+     * repeating pattern, or the best is at the edge of what was searched. */
+    static boolean doubtful(float[] matches, int across, int down) {
+        int best = 0;
+        for (int i = 1; i < matches.length; i++) {
+            best = matches[i] > matches[best] ? i : best;
+        }
+        int bestX = best % across, bestY = best / across;
+        if (bestX == 0 || bestY == 0 || bestX == across - 1 || bestY == down - 1) {
+            return true;
+        }
+        for (int y = 1; y < down - 1; y++) {
+            for (int x = 1; x < across - 1; x++) {
+                int i = y * across + x;
+                float match = matches[i];
+                if (match > matches[best] - SECOND_PEAK && Math.hypot(x - bestX, y - bestY) > 3
+                        && match >= matches[i - 1] && match >= matches[i + 1]
+                        && match >= matches[i - across] && match >= matches[i + across]) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** How alike the pictures are with the patch moved by this much: 1 if
+     * they're the same but for brightness and contrast. */
+    private static float match(int[] main, int[] at, int shift, float[] seen, float mean, float spread) {
+        float mainSum = 0, mainSquares = 0, both = 0;
+        for (int i = 0; i < at.length; i++) {
+            int value = (main[at[i] + shift] >> 8) & 0xFF;
+            mainSum += value;
+            mainSquares += value * value;
+            both += value * (seen[i] - mean);
+        }
+        float mainSpread = mainSquares - mainSum * mainSum / at.length;
+        return (float) (both / Math.sqrt(Math.max(1f, mainSpread * spread)));
+    }
+
+    /** Where the top of a parabola through three neighbors is, from the middle one. */
+    private static float peak(float before, float middle, float after) {
+        float bend = before - 2 * middle + after;
+        return bend >= 0f ? 0f : Math.max(-1f, Math.min(1f, (before - after) / (2 * bend)));
     }
 
     /** For the readout. */

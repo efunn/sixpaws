@@ -19,6 +19,14 @@
     <string name="rangefinder_failed">This phone couldn\'t run both lenses at once.</string>
     <string name="rangefinder_no_positions">This phone doesn\'t say where its lenses are, so the patch can\'t follow the focus.</string>
     <string name="rangefinder_aligned">Lined up.</string>
+    <string name="rangefinder_correction_on">OIS fix: on</string>
+    <string name="rangefinder_correction_timing">OIS + timing fix</string>
+    <string name="rangefinder_correction_off">OIS fix: off</string>
+    <string name="rangefinder_test">OIS test</string>
+    <string name="rangefinder_sway_done">Drift: %1$.3f° without correction, %2$.3f° with it</string>
+    <string name="rangefinder_sway">Testing: %1$d\nMove the phone around a little, aiming at the same thing</string>
+    <string name="rangefinder_no_sway">Couldn\'t match the two pictures often enough. Try something with more detail.</string>
+    <string name="rangefinder_too_close">Too close to line up. Focus farther away.</string>
     <string name="rangefinder_reset">Back to the built-in alignment.</string>
     <string name="rangefinder_no_match">Couldn\'t match the two pictures. Focus on something with more detail.</string>
 </resources>

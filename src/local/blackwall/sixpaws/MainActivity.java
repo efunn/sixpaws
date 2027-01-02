@@ -26,7 +26,6 @@ import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
-import android.hardware.camera2.params.OisSample;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
@@ -41,6 +40,7 @@ import android.os.HandlerThread;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.util.Log;
+import android.util.LongSparseArray;
 import android.util.Size;
 import android.util.SizeF;
 import android.view.GestureDetector;
@@ -208,6 +208,19 @@ public final class MainActivity extends Activity {
     private ImageView deletePointButton;
     private TextView resetTab;
     private PowerReadout powerReadout;
+    private TextView swayTestButton, correctionButton;
+    private LinearLayout readoutButtons;
+    /** What the patch makes up for, to compare: nothing, stabilization, or also
+     * the phone turning between the two lenses' frames. */
+    private static final int CORRECT_NOTHING = 0, CORRECT_OIS = 1, CORRECT_TIMING = 2;
+    private static final int[] CORRECTION_NAMES = {R.string.rangefinder_correction_off,
+            R.string.rangefinder_correction_on, R.string.rangefinder_correction_timing};
+    private volatile int correction = CORRECT_TIMING;
+    private PhoneTurn phoneTurn;
+    /** Whether the gyroscope's clock is the cameras', so they can be compared. */
+    private volatile boolean sharedClock;
+    /** What stabilization does to the aim in this frame, corrected or not. Camera thread. */
+    private double[] swayNow = {0, 0};
     private LaserGrid laserGrid;
     private volatile boolean laserGridOn = false;
 
@@ -219,6 +232,21 @@ public final class MainActivity extends Activity {
      * closed: the camera thread may still be reading from the one before. */
     private final java.util.Map<Lens, ImageReader> patchReaders = new java.util.HashMap<>();
     private volatile boolean alignRequested = false;
+    private volatile boolean swayTestRequested = false;
+    private static final long SWAY_TEST_NANOS = 10_000_000_000L;
+    /** A frame and its details belong together if their times differ by less. */
+    private static final long SAME_FRAME_NANOS = 8_000_000;
+    /** What the two lenses did in the last few frames, by time. Only the camera
+     * thread uses these. */
+    private final LongSparseArray<LensSway.Moment> moments = new LongSparseArray<>();
+    private LensSway.Moment moment;
+    private boolean momentOnTime;
+    /** While testing: the aim each frame needed, and how far off it was. */
+    private List<double[]> swayNeeded, swayLeft;
+    private StringBuilder swayLog;
+    private long swayTestStarted;
+    private long swaySecondsShown;
+    private volatile String swayNote = "", fitNote = "";
     /** The next pair of frames is to be saved as a photo. */
     private volatile boolean pairPhotoRequested = false;
     private long measuredNanos;
@@ -299,6 +327,18 @@ public final class MainActivity extends Activity {
         return bg;
     }
 
+    private TextView readoutButton(float density) {
+        TextView button = new TextView(this);
+        button.setTextColor(Color.WHITE);
+        button.setTextSize(15);
+        button.setGravity(Gravity.CENTER);
+        button.setPadding((int) (16 * density), 0, (int) (16 * density), 0);
+        GradientDrawable background = pillBackground(density);
+        background.setColor(Color.argb(160, 10, 12, 15));
+        button.setBackground(background);
+        return button;
+    }
+
     private void buildUi() {
         float density = getResources().getDisplayMetrics().density;
 
@@ -321,6 +361,7 @@ public final class MainActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         rangefinder = new Rangefinder(this, previewView);
+        phoneTurn = new PhoneTurn(this);
         rangefinder.setVisibility(View.GONE);
         root.addView(rangefinder, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -329,7 +370,7 @@ public final class MainActivity extends Activity {
         statusText.setTextColor(Color.WHITE);
         statusText.setTextSize(15);
         statusText.setGravity(Gravity.CENTER);
-        statusText.setBackgroundColor(Color.argb(160, 10, 12, 15));
+        statusText.setBackgroundColor(Color.argb(235, 10, 12, 15));
         int statusPadH = (int) (16 * density), statusPadV = (int) (10 * density);
         statusText.setPadding(statusPadH, statusPadV, statusPadH, statusPadV);
         statusText.setVisibility(View.GONE);
@@ -338,14 +379,44 @@ public final class MainActivity extends Activity {
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         statusLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         statusLp.topMargin = (int) (24 * density);
-        root.addView(statusText, statusLp);
-
         powerReadout = new PowerReadout(this);
         FrameLayout.LayoutParams powerLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         powerLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         powerLp.topMargin = (int) (8 * density);
-        root.addView(powerReadout, powerLp);
+        swayTestButton = readoutButton(density);
+        swayTestButton.setText(R.string.rangefinder_test);
+        swayTestButton.setOnClickListener(v -> {
+            if (canAlign()) {
+                swayTestRequested = true;
+            }
+        });
+        correctionButton = readoutButton(density);
+        correctionButton.setText(CORRECTION_NAMES[correction]);
+        correctionButton.setOnClickListener(v -> {
+            correction = (correction + 1) % CORRECTION_NAMES.length;
+            correctionButton.setText(CORRECTION_NAMES[correction]);
+        });
+        readoutButtons = new LinearLayout(this);
+        readoutButtons.setVisibility(View.GONE);
+        LinearLayout.LayoutParams correctionLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT);
+        correctionLp.rightMargin = (int) (8 * density);
+        readoutButtons.addView(correctionButton, correctionLp);
+        readoutButtons.addView(swayTestButton, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
+        LinearLayout readoutColumn = new LinearLayout(this);
+        readoutColumn.setOrientation(LinearLayout.VERTICAL);
+        readoutColumn.setGravity(Gravity.CENTER_HORIZONTAL);
+        readoutColumn.addView(powerReadout, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams testLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, (int) (48 * density));
+        testLp.topMargin = (int) (8 * density);
+        readoutColumn.addView(readoutButtons, testLp);
+        root.addView(readoutColumn, powerLp);
+        // In front of the readout, which would hide it.
+        root.addView(statusText, statusLp);
 
         lensColumn = new LinearLayout(this);
         lensColumn.setOrientation(LinearLayout.VERTICAL);
@@ -485,6 +556,7 @@ public final class MainActivity extends Activity {
         shutterButton.setOnLongClickListener(v -> {
             powerReadout.toggle();
             updateLaserGrid();
+            updateReadoutButtons();
             return true;
         });
         controlsRow.addView(shutterButton);
@@ -909,7 +981,11 @@ public final class MainActivity extends Activity {
     }
 
     private void showBriefly(int message) {
-        setStatus(getString(message));
+        showBriefly(getString(message));
+    }
+
+    private void showBriefly(String message) {
+        setStatus(message);
         statusText.postDelayed(hideStatus, BRIEFLY_MS);
     }
 
@@ -1534,7 +1610,16 @@ public final class MainActivity extends Activity {
         return true;
     }
 
+    private void updateReadoutButtons() {
+        readoutButtons.setVisibility(rangefinderWide != null && powerReadout.getVisibility() == View.VISIBLE
+                ? View.VISIBLE : View.GONE);
+    }
+
     private void showRangefinder() {
+        updateReadoutButtons();
+        if (rangefinderWide == null) {
+            phoneTurn.stop();
+        }
         rangefinder.clear();
         rangefinder.setVisibility(rangefinderWide != null ? View.VISIBLE : View.GONE);
         laserGridOn = Build.VERSION.SDK_INT >= 29 && wantsLaserGrid();
@@ -1559,7 +1644,12 @@ public final class MainActivity extends Activity {
         float[] aim = loadAim(lens, wide);
         rangefinder.setLenses(lens.optics, previewSizeCache, wide.optics,
                 new Size(reader.getWidth(), reader.getHeight()), aim[0], aim[1]);
+        Integer clock = lens.optics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
+        sharedClock = clock != null && clock == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
+        phoneTurn.start(bgHandler);
         alignRequested = false;
+        swayTestRequested = false;
+        fitNote = "";
         mainFocusActual = currentFocusDistance;
         wideFocusActual = Math.min(currentFocusDistance, wide.minFocusDistance);
         mainZoomActual = 1f;
@@ -1593,6 +1683,7 @@ public final class MainActivity extends Activity {
 
     /** Camera thread. */
     private void onWideFrame(ImageReader reader) {
+        showPair(true);
         Image image = reader.acquireLatestImage();
         if (image == null) {
             return;
@@ -1605,23 +1696,34 @@ public final class MainActivity extends Activity {
             waitingWide.close();
         }
         waitingWide = image;
-        showPair();
+        showPair(false);
     }
 
     /** Shows both lenses' frames together, so that moving the phone doesn't pull
-     * the two images apart. Camera thread. */
-    private void showPair() {
+     * the two images apart. Waits for where the lenses were, unless it has to be
+     * now because the next frame is here. Camera thread. */
+    private void showPair(boolean now) {
         if (waitingMain == null || waitingWide == null) {
             return;
         }
-        long ahead;
+        long ahead, taken;
         try {
-            ahead = waitingMain.getTimestamp() - waitingWide.getTimestamp();
+            taken = waitingMain.getTimestamp();
+            ahead = taken - waitingWide.getTimestamp();
         } catch (IllegalStateException e) {
             dropWaitingFrames(); // The camera was closed in the meantime.
             return;
         }
         if (Math.abs(ahead) <= SAME_MOMENT_NANOS) {
+            LensSway.Moment found = momentAt(taken);
+            if (found == null && !now) {
+                return;
+            }
+            if (found != null) {
+                moment = found;
+            }
+            momentOnTime = found != null;
+            steady();
             Image main = waitingMain, wide = waitingWide;
             waitingMain = null;
             waitingWide = null;
@@ -1639,7 +1741,59 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private LensSway.Moment momentAt(long time) {
+        for (int i = moments.size() - 1; i >= 0; i--) {
+            if (Math.abs(moments.keyAt(i) - time) <= SAME_FRAME_NANOS) {
+                return moments.valueAt(i);
+            }
+        }
+        return null;
+    }
+
+    /** Moves the patch to make up for what stabilization did to both pictures,
+     * and for how far the phone turned between them. Camera thread. */
+    private void steady() {
+        Lens wide = rangefinderWide;
+        LensSway.Moment m = moment;
+        double[] sway = new double[2], lag = null;
+        boolean known = true;
+        if (m != null && wide != null) {
+            double[] ofMain = m.main == null ? new double[2] : LensSway.effect(lens.physicalId, m.main);
+            double[] ofWide = m.wide == null ? new double[2] : LensSway.effect(wide.physicalId, m.wide);
+            known = ofMain != null && ofWide != null;
+            if (known) { // Correcting only one of them could make it worse.
+                sway[0] = ofMain[0] - ofWide[0];
+                sway[1] = ofMain[1] - ofWide[1];
+            }
+            lag = sharedClock && momentOnTime && m.mainAt != 0 && m.wideAt != 0
+                    ? phoneTurn.between(m.mainAt, m.wideAt) : null;
+        }
+        int correct = correction;
+        boolean timing = correct == CORRECT_TIMING && lag != null;
+        swayNow = timing ? new double[]{sway[0] + lag[0], sway[1] + lag[1]} : sway;
+        rangefinder.setSway(correct == CORRECT_NOTHING ? 0 : swayNow[0], correct == CORRECT_NOTHING ? 0 : swayNow[1]);
+        if (powerReadout.isShown()) {
+            swayNote = (known ? String.format(java.util.Locale.US, (correct != CORRECT_NOTHING ? "corrected by" : "NOT corrected, would be")
+                            + " %.2f\u00b0, %.2f\u00b0",
+                    Math.toDegrees(sway[0]), Math.toDegrees(sway[1])) : "lens movement unknown")
+                    + (correct != CORRECT_TIMING ? "" : lag == null ? ", timing unknown"
+                    : String.format(java.util.Locale.US, ", timing %.2f\u00b0, %.2f\u00b0 (%.1f ms)",
+                    Math.toDegrees(lag[0]), Math.toDegrees(lag[1]), (m.wideAt - m.mainAt) / 1e6))
+                    + (momentOnTime ? "" : " (late)");
+        }
+        if (swayNeeded != null && m != null) {
+            swayLog.append("steady ").append(momentOnTime)
+                    .append(" main ").append(java.util.Arrays.toString(m.main))
+                    .append(" patch ").append(java.util.Arrays.toString(m.wide))
+                    .append(" sway ").append(java.util.Arrays.toString(sway))
+                    .append(" timing ").append(java.util.Arrays.toString(lag)).append(" setting ").append(correct).append('\n');
+        }
+    }
+
     private void dropWaitingFrames() {
+        moments.clear();
+        moment = null;
+        swayNeeded = null;
         if (waitingMain != null) {
             waitingMain.close();
             waitingMain = null;
@@ -1677,6 +1831,17 @@ public final class MainActivity extends Activity {
         Float wideFocus = wideResult == null ? null : wideResult.get(CaptureResult.LENS_FOCUS_DISTANCE);
         Float wideZoom = wideResult == null || Build.VERSION.SDK_INT < 30 ? null
                 : wideResult.get(CaptureResult.CONTROL_ZOOM_RATIO);
+        Long taken = total.get(CaptureResult.SENSOR_TIMESTAMP);
+        if (swayNeeded != null) {
+            swayLog.append("result ").append(taken).append("\n main ").append(LensSway.raw(mainResult))
+                    .append("\n patch ").append(LensSway.raw(wideResult)).append('\n');
+        }
+        if (taken != null) {
+            moments.put(taken, new LensSway.Moment(mainResult, wideResult));
+            while (moments.size() > 8) {
+                moments.removeAt(0);
+            }
+        }
         mainFocusActual = mainFocus != null ? mainFocus : currentFocusDistance;
         wideFocusActual = wideFocus != null ? wideFocus : Math.min(currentFocusDistance, wide.minFocusDistance);
         Float mainZoom = mainResult == null || Build.VERSION.SDK_INT < 30 ? null
@@ -1686,6 +1851,7 @@ public final class MainActivity extends Activity {
         if (powerReadout.isShown()) {
             rangefinderLive = "now: main " + live(mainResult) + ", patch " + live(wideResult);
         }
+        showPair(false);
     }
 
     /** Stabilization, and where the lens says its center is right now. */
@@ -1698,25 +1864,18 @@ public final class MainActivity extends Activity {
         return (stabilizing == null ? "OIS ?" : stabilizing == 0 ? "OIS off" : "OIS on")
                 + (k == null || k.length < 4 ? "" : String.format(java.util.Locale.US, " f %.0f at %.0f,%.0f",
                 k[0], k[2], k[3]))
-                + shifted(result);
+                + positionText(LensSway.read(result));
     }
 
-    /** How far stabilization has moved the picture, if the lens says. */
-    private static String shifted(CaptureResult result) {
-        OisSample[] samples = Build.VERSION.SDK_INT >= 28 ? result.get(CaptureResult.STATISTICS_OIS_SAMPLES) : null;
-        if (samples == null || samples.length == 0) {
-            return "";
-        }
-        OisSample last = samples[samples.length - 1];
-        return String.format(java.util.Locale.US, " shifted %.0f,%.0f", last.getXshift(), last.getYshift());
+    private static String positionText(double[] position) {
+        return position == null ? ", no position"
+                : String.format(java.util.Locale.US, ", position %.0f,%.0f", position[0], position[1]);
     }
 
-    /** Off keeps the lenses still. Moving them would move the patch. */
+    /** Each lens steadies itself, which moves their pictures apart. The patch
+     * is corrected for that in steady(). */
     private static void setStabilization(CaptureRequest.Builder builder) {
-        builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
-        if (Build.VERSION.SDK_INT >= 28) {
-            builder.set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CaptureRequest.STATISTICS_OIS_DATA_MODE_ON);
-        }
+        builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
     }
 
     /** Which way the two lenses point is saved for each pair of them. */
@@ -1728,7 +1887,7 @@ public final class MainActivity extends Activity {
         android.content.SharedPreferences saved = getSharedPreferences("rangefinder", MODE_PRIVATE);
         String key = aimKey(main, wide);
         float[] usual = measuredAim(key);
-        return new float[]{saved.getFloat(key + "x", usual[0]), saved.getFloat(key + "y", usual[1])};
+        return new float[]{saved.getFloat("aim" + key + "x", usual[0]), saved.getFloat("aim" + key + "y", usual[1])};
     }
 
     /** Measured by lining up something about 1 m away on one Pixel 10 Pro XL,
@@ -1766,7 +1925,7 @@ public final class MainActivity extends Activity {
     private void saveAim(double x, double y) {
         String key = aimKey(lens, rangefinderWide);
         getSharedPreferences("rangefinder", MODE_PRIVATE).edit()
-                .putFloat(key + "x", (float) x).putFloat(key + "y", (float) y).apply();
+                .putFloat("aim" + key + "x", (float) x).putFloat("aim" + key + "y", (float) y).apply();
     }
 
     /** Only with the readout on, so that a stray touch can't spoil it. */
@@ -1784,34 +1943,31 @@ public final class MainActivity extends Activity {
     private void resetAlignment() {
         if (canAlign()) {
             String key = aimKey(lens, rangefinderWide);
-            getSharedPreferences("rangefinder", MODE_PRIVATE).edit().remove(key + "x").remove(key + "y").apply();
+            getSharedPreferences("rangefinder", MODE_PRIVATE).edit().remove("aim" + key + "x").remove("aim" + key + "y").apply();
             float[] aim = loadAim(lens, rangefinderWide);
             rangefinder.setAim(aim[0], aim[1]);
+            fitNote = "";
             showBriefly(R.string.rangefinder_reset);
         }
     }
 
-    /** Once a second while the readout is up. Camera thread. */
+    /** Does what was asked for by tapping or with the test button, and measures
+     * how far off the patch is once a second while the readout is up. Camera thread. */
     private void measureRangefinder(Image main, Rect wideArea, float mainZoom) {
+        if (swayTestRequested) {
+            swayTestRequested = false;
+            startSwayTest();
+        }
+        if (swayNeeded != null) {
+            alignRequested = false;
+            continueSwayTest(main, wideArea, mainZoom);
+            return;
+        }
         if (alignRequested) {
             alignRequested = false;
-            Rangefinder.Offset offset = rangefinder.compare(previewPixels, main.getWidth(), main.getHeight(),
-                    widePixels, wideArea, rotationDegrees,
-                    mainFocusActual, mainZoom, wideFocusActual, wideZoomActual);
-            double[] aim = rangefinder.aimFor(offset, mainFocusActual, mainZoom);
-            CameraCaptureSession session = captureSession;
-            runOnUiThread(() -> {
-                if (session == null || captureSession != session || rangefinderWide == null) {
-                    return;
-                }
-                if (aim == null) {
-                    showBriefly(R.string.rangefinder_no_match);
-                } else {
-                    rangefinder.setAim(aim[0], aim[1]);
-                    saveAim(aim[0], aim[1]);
-                    showBriefly(R.string.rangefinder_aligned);
-                }
-            });
+            double[] aim = rangefinder.aimFor(compareLenses(main, wideArea, mainZoom), mainFocusActual, mainZoom);
+            double[] sway = swayNow;
+            alignOnce(aim == null ? null : new double[]{aim[0] - sway[0], aim[1] - sway[1]});
         }
         long now = System.nanoTime();
         if (!powerReadout.isShown() || now - measuredNanos < 1_000_000_000L) {
@@ -1823,11 +1979,140 @@ public final class MainActivity extends Activity {
                 mainFocusActual, mainZoom, wideFocusActual, wideZoomActual);
     }
 
+    private Rangefinder.Offset compareLenses(Image main, Rect wideArea, float mainZoom) {
+        return rangefinder.compare(previewPixels, main.getWidth(), main.getHeight(),
+                widePixels, wideArea, rotationDegrees,
+                mainFocusActual, mainZoom, wideFocusActual, wideZoomActual);
+    }
+
+    /** Null if there was no clear match. */
+    private void alignOnce(double[] aim) {
+        CameraCaptureSession session = captureSession;
+        runOnUiThread(() -> {
+            if (session == null || captureSession != session || rangefinderWide == null) {
+                return;
+            }
+            if (aim == null) {
+                showBriefly(R.string.rangefinder_no_match);
+            } else {
+                rangefinder.setAim(aim[0], aim[1]);
+                saveAim(aim[0], aim[1]);
+                showBriefly(R.string.rangefinder_aligned);
+            }
+        });
+    }
+
+    /** Watches for ten seconds how far the two pictures drift apart, and how much
+     * of that is left after correcting it. Changes nothing. */
+    private void startSwayTest() {
+        Lens wide = rangefinderWide;
+        if (wide == null) {
+            return;
+        }
+        swayNeeded = new ArrayList<>();
+        swayLeft = new ArrayList<>();
+        swayLog = new StringBuilder("sixpaws stabilizer test, main lens " + lens.physicalId + ", patch lens "
+                + wide.physicalId + ", " + Build.MODEL + "\n");
+        swayTestStarted = System.nanoTime();
+        swaySecondsShown = -1;
+    }
+
+    private void continueSwayTest(Image main, Rect wideArea, float mainZoom) {
+        Rangefinder.Offset offset = compareLenses(main, wideArea, mainZoom);
+        double[] needed = rangefinder.aimFor(offset, mainFocusActual, mainZoom);
+        double[] sway = swayNow;
+        swayLog.append("frame ").append(main.getTimestamp())
+                .append(" offset ").append(offset.x).append(' ').append(offset.y)
+                .append(" match ").append(offset.match).append(" doubtful ").append(offset.doubtful)
+                .append(" zoom ").append(mainZoom)
+                .append(" aim ").append(java.util.Arrays.toString(needed)).append('\n');
+        if (needed != null && momentOnTime) {
+            swayNeeded.add(needed);
+            swayLeft.add(new double[]{needed[0] - sway[0], needed[1] - sway[1]});
+        }
+        long left = SWAY_TEST_NANOS - (System.nanoTime() - swayTestStarted);
+        long secondsLeft = (left + 999_999_999L) / 1_000_000_000L;
+        if (left <= 0) {
+            finishSwayTest();
+        } else if (secondsLeft != swaySecondsShown) {
+            swaySecondsShown = secondsLeft;
+            String message = getString(R.string.rangefinder_sway, secondsLeft);
+            runOnUiThread(() -> showBriefly(message));
+        }
+    }
+
+    private void finishSwayTest() {
+        int matches = swayNeeded.size();
+        String result = matches < 20 ? getString(R.string.rangefinder_no_sway)
+                : getString(R.string.rangefinder_sway_done, drift(swayNeeded), drift(swayLeft));
+        swayNeeded = null;
+        boolean saved = saveLog("sixpaws_sway_", swayLog.append(result).append('\n').toString());
+        runOnUiThread(() -> {
+            fitNote = "\n" + result + " (" + matches + " matches" + (saved ? ")" : ", data not saved)");
+            showBriefly(result);
+        });
+    }
+
+    /** How far these typically are from their middle, in degrees. Medians, so
+     * that a few frames matched wrongly don't count. */
+    private static double drift(List<double[]> aims) {
+        int count = aims.size();
+        double[] x = new double[count], y = new double[count], away = new double[count];
+        for (int i = 0; i < count; i++) {
+            x[i] = aims.get(i)[0];
+            y[i] = aims.get(i)[1];
+        }
+        java.util.Arrays.sort(x);
+        java.util.Arrays.sort(y);
+        for (int i = 0; i < count; i++) {
+            away[i] = Math.hypot(aims.get(i)[0] - x[count / 2], aims.get(i)[1] - y[count / 2]);
+        }
+        java.util.Arrays.sort(away);
+        return Math.toDegrees(away[count / 2]);
+    }
+
+    /** Into the phone's Downloads folder, to look at later. */
+    private boolean saveLog(String name, String text) {
+        if (Build.VERSION.SDK_INT < 29) {
+            return false;
+        }
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, name + System.currentTimeMillis() + ".txt");
+        values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+        try {
+            Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) {
+                return false;
+            }
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            Log.e(TAG, "Couldn't save the sway test", e);
+            return false;
+        }
+    }
+
+    /** The few lines worth reading on screen. The rest is in the log. */
+    private String rangefinderSummary() {
+        Lens l = lens, wide = rangefinderWide;
+        if (wide == null) {
+            return null;
+        }
+        float[] aim = loadAim(l, wide);
+        String text = formatZoomLabel(l.ratio) + ": " + swayNote
+                + "\npatch should move " + rangefinderOffset
+                + String.format(java.util.Locale.US, "\naim %.5f, %.5f", aim[0], aim[1]) + fitNote;
+        return text;
+    }
+
     private String describeRangefinder() {
         return rangefinderWide == null ? "" : String.format(java.util.Locale.US,
                 "\n%s\npatch focus %s, zoom %.2f, cameras say %.2f and %.2f\npatch should move %s\n%s%s",
                 rangefinder.describe(mainFocusActual, mainZoomActual * currentZoom),
-                centimeters(wideFocusActual), currentZoom, mainZoomActual, wideZoomActual, rangefinderOffset, rangefinderLive, describeAims());
+                centimeters(wideFocusActual), currentZoom, mainZoomActual, wideZoomActual, rangefinderOffset, rangefinderLive, "\nsway " + swayNote + fitNote + describeAims());
     }
 
     private void startRepeatingPreview(CameraCaptureSession started) {
@@ -1868,6 +2153,7 @@ public final class MainActivity extends Activity {
 
     private void closeCamera() {
         lensSwitching = false;
+        phoneTurn.stop();
         if (captureSession != null) {
             captureSession.close();
             captureSession = null;
@@ -1938,6 +2224,10 @@ public final class MainActivity extends Activity {
             return;
         }
         currentFocusDistance = (float) Math.pow(1f - value, FOCUS_CURVE) * lens.minFocusDistance;
+        sendFocus();
+    }
+
+    private void sendFocus() {
         if (previewBuilder == null || captureSession == null) {
             return;
         }
@@ -2032,6 +2322,7 @@ public final class MainActivity extends Activity {
             // The lens to sensor distance the phone works with, in mm.
             String effective = intrinsics == null || sensor == null || allPixels == null ? "?"
                     : String.format(java.util.Locale.US, "%.2f", intrinsics[0] * sensor.getWidth() / allPixels.getWidth());
+            powerReadout.showInstead(rangefinderWide == null ? null : rangefinderSummary());
             powerReadout.setFocus(String.format(java.util.Locale.US,
                     "focus %s asked, %s actual, %s\nsharp from %s to %s\nf %.2f mm, effective %s mm",
                     centimeters(currentFocusDistance), actual == null ? "?" : centimeters(actual),
@@ -2150,6 +2441,7 @@ public final class MainActivity extends Activity {
     // ------------------------------------------------------------- Frames --
 
     private void onPreviewFrame(ImageReader reader) {
+        showPair(true);
         Image image = reader.acquireLatestImage();
         if (image == null) {
             return;
@@ -2162,7 +2454,7 @@ public final class MainActivity extends Activity {
             waitingMain.close();
         }
         waitingMain = image;
-        showPair();
+        showPair(false);
     }
 
     /** Filters a frame, puts it on screen and closes it. The wide lens's frame
@@ -2198,6 +2490,9 @@ public final class MainActivity extends Activity {
             Bitmap wideBitmap = wideArea != null ? convertWide(wideImage, wideArea) : null;
             if (wideArea != null) {
                 measureRangefinder(image, wideArea, mainZoom);
+            } else if (wideImage != null && alignRequested) {
+                alignRequested = false;
+                runOnUiThread(() -> showBriefly(R.string.rangefinder_too_close));
             }
             Rangefinder.Patch patch = wideArea == null ? null
                     : rangefinder.place(wideBitmap, wideArea, mainFocusActual, mainZoom, wideFocusActual, wideZoomActual);

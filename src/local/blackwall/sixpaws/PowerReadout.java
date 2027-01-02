@@ -35,6 +35,7 @@ public final class PowerReadout extends TextView {
     private long frameNanos = 0;
     private long since = 0;
     private volatile String focus = "";
+    private volatile String instead;
 
     private final Window window;
     private final Window.OnFrameMetricsAvailableListener redrawListener = this::countRedraw;
@@ -117,6 +118,12 @@ public final class PowerReadout extends TextView {
         focus = text;
     }
 
+    /** Shows only this, and leaves everything else to the log. Null for the
+     * usual. Called from the camera thread. */
+    public void showInstead(String text) {
+        instead = text;
+    }
+
     /** Called from the camera thread. */
     public synchronized void countFrame(long nanos) {
         frames++;
@@ -138,7 +145,8 @@ public final class PowerReadout extends TextView {
         float[] speed = takeFrames();
         String text = String.format(Locale.US, "%.0f fps, %.1f ms per frame, %s", speed[0], speed[1], power())
                 + "\n" + takeRedraws(speed[2]) + "\n" + focus;
-        setText(text);
+        String only = instead;
+        setText(only != null ? only : text);
         Log.i("SixPaws", text);
         postDelayed(update, INTERVAL_MS);
     }
